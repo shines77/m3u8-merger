@@ -5,7 +5,7 @@ Windows 图形工具。选择本地 HLS 播放列表，按播放列表的顺序�
 ## 运行 Windows EXE
 
 - `python/dist/M3U8Merger.exe` 是 Windows x64 完整版，内含 Python、Tkinter、FFmpeg 和 FFprobe，无需安装运行环境或配置 `PATH`。
-- `python/dist/M3U8Merger-Lite.exe` 是 Windows x64 轻量版，使用外部 FFmpeg，无需安装 Python。未配置时，确认后可搜索应用目录、`PATH` 及 WinGet、Scoop、Chocolatey 等常见安装位置。也可用「选择」指定 FFmpeg 安装目录或 `bin` 目录。安装目录需同时提供同版本的 `ffmpeg.exe` 和 `ffprobe.exe`。配置成功后会记住路径。
+- `python/dist/M3U8Merger-Lite.exe` 是 Windows x64 轻量版，使用外部 FFmpeg，无需安装 Python。未配置时，确认后可搜索应用目录、`PATH` 及 WinGet、Scoop、Chocolatey 等常见安装位置。两行「选择」分别指定 `ffmpeg.exe` 和 `ffprobe.exe`，支持不同目录。如果另一项尚未设置，应用会尝试采用所选文件旁边可运行的另一个工具。应用会显示并记住两个文件的完整路径。
 
 两个版本首次浏览都从 EXE 所在目录打开。
 
@@ -17,6 +17,7 @@ Windows 图形工具。选择本地 HLS 播放列表，按播放列表的顺序�
 
 ```powershell
 python python/app.pyw
+python python/app.pyw --light
 ```
 
 ## 重新打包

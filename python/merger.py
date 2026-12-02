@@ -256,25 +256,29 @@ def find_tools():
     return tools
 
 
+def hls_input_options(executable, playlist, job):
+    demuxer = job.run([executable, "-hide_banner", "-loglevel", "error", "-h", "demuxer=hls"])
+    options = ["-protocol_whitelist", "file,crypto", "-allowed_extensions", "ALL"]
+    if "-allowed_segment_extensions" in demuxer:
+        options += ["-allowed_segment_extensions", "ALL"]
+    if "-extension_picky" in demuxer:
+        options += ["-extension_picky", "0"]
+    return [*options, "-f", "hls", "-i", str(playlist)]
+
+
 class Analysis:
     def __init__(self, source, job, tools=None):
         self.ffmpeg, self.ffprobe = tools if tools is not None else find_tools()
-        ffprobe = self.ffprobe
         self.source_rates = None
         self.encoders = None
         self.temp = tempfile.TemporaryDirectory(prefix="hls-merger-")
         try:
             playlist = Playlist(self.temp.name, job)
             prepared = playlist.prepare(source.resolve())
-            demuxer = job.run([ffprobe, "-hide_banner", "-loglevel", "error", "-h", "demuxer=hls"])
-            self.input_options = ["-protocol_whitelist", "file,crypto", "-allowed_extensions", "ALL"]
-            if "-allowed_segment_extensions" in demuxer:
-                self.input_options += ["-allowed_segment_extensions", "ALL"]
-            if "-extension_picky" in demuxer:
-                self.input_options += ["-extension_picky", "0"]
-            self.input_options += ["-f", "hls", "-i", str(prepared)]
+            self.input_options = hls_input_options(self.ffmpeg, prepared, job)
+            self.probe_options = hls_input_options(self.ffprobe, prepared, job)
             info = json.loads(job.run([
-                ffprobe, "-v", "error", *self.input_options, "-show_programs", "-show_format", "-of", "json",
+                self.ffprobe, "-v", "error", *self.probe_options, "-show_programs", "-show_format", "-of", "json",
             ]))
             self.resources = playlist.resources
             self.warnings = sorted(playlist.warnings)
@@ -312,7 +316,7 @@ class Analysis:
                 durations[index] += float(duration)
 
         job.run([
-            self.ffprobe, "-v", "error", *self.input_options, "-show_packets",
+            self.ffprobe, "-v", "error", *self.probe_options, "-show_packets",
             "-show_entries", "packet=stream_index,duration_time,size", "-of", "compact=p=0",
         ], read_packet)
         rates = {}

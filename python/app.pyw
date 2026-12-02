@@ -1,5 +1,7 @@
 """Windows-friendly Tkinter entry point for the local HLS merger."""
 
+import argparse
+import json
 import os
 from pathlib import Path
 import queue
@@ -8,7 +10,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from ffmpeg_tools import search_installations, tools_in_directory, validate_installation
+from ffmpeg_tools import TOOL_NAMES, configure_tool, existing_tools, load_tools, search_installations
 from merger import Analysis, Cancelled, Job
 from transcode import H264_AAC, TranscodeSettings
 from transcode_dialog import settings_dialog
@@ -59,9 +61,9 @@ class MergerWindow:
         app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home())
         preferences = app_data / "M3U8Merger"
         self.playlist_history = preferences / "last-playlist-directory.txt"
-        self.tools_history = preferences / "ffmpeg-directory.txt"
+        self.tools_history = preferences / "ffmpeg-tools.json"
         self.light = light
-        self.tools = None
+        self.tools = {}
         self.tools_buttons = ()
         try:
             saved_directory = self.playlist_history.read_text(encoding="utf-8")
@@ -114,36 +116,39 @@ class MergerWindow:
         self.source_entry.bind("<Return>", lambda _: self.analyze() if self.job is None else None)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_timer = root.after(80, self.poll)
-        self.startup_prompt = root.after_idle(self.search_tools) if light and not self.tools else None
+        self.startup_prompt = root.after_idle(self.search_tools) if light and len(self.tools) < len(TOOL_NAMES) else None
 
     def add_tools_controls(self, form):
-        self.tools_status = tk.StringVar(value="未设置")
-        try:
-            saved = self.tools_history.read_text(encoding="utf-8")
-            self.tools = tools_in_directory(Path(saved)) if saved else None
-        except (OSError, UnicodeError):
-            pass
-        if self.tools:
-            self.tools_status.set(str(Path(self.tools[0]).parent))
-        ttk.Label(form, text="FFmpeg").grid(row=4, column=0, sticky="w", pady=7)
-        ttk.Entry(form, textvariable=self.tools_status, state="readonly").grid(
-            row=4, column=1, sticky="ew", padx=(10, 6)
-        )
-        choose = ttk.Button(form, text="选择…", command=self.choose_tools)
-        choose.grid(row=4, column=2)
+        self.tools = load_tools(self.tools_history)
+        self.tools_status = {}
+        buttons = []
+        for row, (name, label) in enumerate(zip(TOOL_NAMES, ("FFmpeg", "FFprobe")), 4):
+            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=7)
+            status = tk.StringVar(value=self.tools.get(name, "未设置"))
+            self.tools_status[name] = status
+            ttk.Label(form, textvariable=status, wraplength=350, justify="left").grid(
+                row=row, column=1, sticky="ew", padx=(10, 6), pady=4
+            )
+            button = ttk.Button(form, text="选择…", command=lambda tool=name: self.choose_tool(tool))
+            button.grid(row=row, column=2)
+            buttons.append(button)
         search = ttk.Button(form, text="搜索…", command=self.search_tools)
-        search.grid(row=4, column=3, padx=(6, 0))
-        self.tools_buttons = (choose, search)
+        search.grid(row=4, column=3, rowspan=2, padx=(6, 0))
+        self.tools_buttons = (*buttons, search)
 
-    def choose_tools(self):
-        initial = Path(self.tools[0]).parent if self.tools else application_directory()
-        folder = filedialog.askdirectory(
-            parent=self.root, initialdir=str(initial), title="选择 FFmpeg 安装目录", mustexist=True,
+    def choose_tool(self, name):
+        current = existing_tools(self.tools)
+        recent = current.get(name) or next(iter(current.values()), None)
+        initial = Path(recent).parent if recent else application_directory()
+        filename = f"{name}.exe"
+        selected = filedialog.askopenfilename(
+            parent=self.root, title=f"选择 {filename}", initialdir=str(initial), initialfile=filename,
+            filetypes=[(filename, filename), ("可执行文件", "*.exe")],
         )
-        if folder:
+        if selected:
             self.start_job(
-                "tools", "正在验证 FFmpeg 和 FFprobe…",
-                lambda job: validate_installation(Path(folder), job), animated=True,
+                "tools", f"正在验证 {filename}…",
+                lambda job: configure_tool(name, Path(selected).absolute(), current, job), animated=True,
             )
 
     def search_tools(self):
@@ -152,18 +157,18 @@ class MergerWindow:
         approved = messagebox.askyesno(
             "搜索 FFmpeg",
             "要搜索已安装的 FFmpeg 和 FFprobe 吗？\n"
-            "将检查 PATH、应用目录和常见安装位置。也可以点击「选择」手动指定目录。",
+            "将检查 PATH、应用目录和常见安装位置。也可以点击各自的「选择」指定文件。",
             parent=self.root,
         )
         if approved:
             def work(job):
                 return search_installations(
-                    application_directory(), job,
+                    application_directory(), self.tools, job,
                     lambda index, total: self.events.put(("search_progress", (index, total))),
                 )
             self.start_job("tools", "正在搜索 FFmpeg…", work, animated=False)
-        elif not self.tools:
-            self.status.set("请点击「选择」指定 FFmpeg 安装目录。")
+        elif len(self.tools) < len(TOOL_NAMES):
+            self.status.set("请点击「选择」指定缺少的工具文件。")
 
     def path_field(self, form, row, caption, value, command):
         ttk.Label(form, text=caption).grid(row=row, column=0, sticky="w", pady=7)
@@ -253,10 +258,13 @@ class MergerWindow:
             return
         self.source_changed()
         self.suggest_output()
-        if self.light and not self.tools:
-            self.status.set("请先使用「选择」或「搜索」设置 FFmpeg。")
-            return
-        tools = self.tools
+        tools = None
+        if self.light:
+            current = existing_tools(self.tools)
+            if len(current) < len(TOOL_NAMES):
+                self.status.set("请先使用「选择」或「搜索」设置 FFmpeg 和 FFprobe。")
+                return
+            tools = tuple(current[name] for name in TOOL_NAMES)
         self.start_job("analyzed", "正在分析播放列表…", lambda job: Analysis(path, job, tools), animated=True)
 
     def export(self):
@@ -337,21 +345,23 @@ class MergerWindow:
             elif event == "exported":
                 self.status.set(f"已导出 {value}")
             elif event == "tools":
-                if value:
-                    self.tools = value
-                    folder = str(Path(value[0]).parent)
-                    self.tools_status.set(folder)
-                    try:
-                        self.tools_history.parent.mkdir(parents=True, exist_ok=True)
-                        self.tools_history.write_text(folder, encoding="utf-8")
-                    except OSError:
-                        pass
-                    if not self.closing and Path(self.source.get().strip().strip('"')).is_file():
-                        self.analyze()
-                    else:
-                        self.status.set("FFmpeg 已就绪。请选择本地 M3U8 播放列表。")
+                if value != self.tools and self.analysis:
+                    self.source_changed()
+                self.tools = value
+                for name in TOOL_NAMES:
+                    self.tools_status[name].set(value.get(name, "未设置"))
+                try:
+                    self.tools_history.parent.mkdir(parents=True, exist_ok=True)
+                    self.tools_history.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+                except OSError:
+                    pass
+                missing = [f"{name}.exe" for name in TOOL_NAMES if name not in value]
+                if missing:
+                    self.status.set(f"请点击「选择」指定 {' 和 '.join(missing)}。")
+                elif not self.closing and Path(self.source.get().strip().strip('"')).is_file():
+                    self.analyze()
                 else:
-                    self.status.set("未找到可用的 FFmpeg 和 FFprobe。请点击「选择」指定安装目录。")
+                    self.status.set("FFmpeg 和 FFprobe 已就绪。请选择本地 M3U8 播放列表。")
             elif event == "cancelled":
                 self.status.set("操作已取消。")
             else:
@@ -378,6 +388,11 @@ class MergerWindow:
 
 
 if __name__ == "__main__":
+    light = Path(__file__).with_name("external-ffmpeg").is_file()
+    if not getattr(sys, "frozen", False):
+        parser = argparse.ArgumentParser(description="本地 M3U8 转 MP4")
+        parser.add_argument("--light", action="store_true", help="验证使用外部工具的轻量版界面")
+        light = parser.parse_args().light
     root = tk.Tk()
-    MergerWindow(root, light=Path(__file__).with_name("external-ffmpeg").is_file())
+    MergerWindow(root, light=light)
     root.mainloop()
