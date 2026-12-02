@@ -19,7 +19,7 @@
 
 - 使用 Git 管理仓库，提交信息遵循 Conventional Commits
 - 每个有意义的阶段性变更都要单独提交，不堆成一个大提交
-- 提交信息主体使用中文，格式：`[前缀][模块] 变更的内容`，前缀如 `feat`、`fix`、`refactor`、`docs`、`test`、`build`、`chore` 保持常规英文短词
+- 提交信息主体使用中文，格式：`前缀[模块]: 变更的内容`，前缀如 `feat`、`fix`、`refactor`、`docs`、`test`、`build`、`chore` 保持常规英文短词
 - 首行简要描述核心变更；空行后补充中文详细说明，必要时用项目符号列出实现细节、原因和验证结果
 - 编辑前和提交前检查 `git status` 与相关 diff；只暂存本阶段文件，不使用 `git add .` 或 `git add -A` 混入无关文件
 - 不覆盖、重置、清理或丢弃用户已有的无关修改；禁止使用 `git reset --hard`、`git clean` 等破坏性命令
