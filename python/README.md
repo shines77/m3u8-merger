@@ -4,7 +4,10 @@ Windows 图形工具。选择本地 HLS 播放列表，按播放列表的顺序�
 
 ## 运行 Windows EXE
 
-双击 `python/dist/M3U8Merger.exe`。这是 Windows x64 单文件版本，内含 Python、Tkinter、FFmpeg 和 FFprobe，无需安装运行环境或配置 `PATH`。第一次浏览从 EXE 所在目录打开。
+- `python/dist/M3U8Merger.exe` 是 Windows x64 完整版，内含 Python、Tkinter、FFmpeg 和 FFprobe，无需安装运行环境或配置 `PATH`。
+- `python/dist/M3U8Merger-Lite.exe` 是 Windows x64 轻量版，使用外部 FFmpeg，无需安装 Python。未配置时，确认后可搜索应用目录、`PATH` 及 WinGet、Scoop、Chocolatey 等常见安装位置。也可用「选择」指定 FFmpeg 安装目录或 `bin` 目录。安装目录需同时提供同版本的 `ffmpeg.exe` 和 `ffprobe.exe`。配置成功后会记住路径。
+
+两个版本首次浏览都从 EXE 所在目录打开。
 
 ## 从源码启动
 
@@ -23,9 +26,10 @@ python python/app.pyw
 ```powershell
 python -m pip install -r python/requirements-build.txt
 python python/build_windows.py
+python python/build_windows.py --light
 ```
 
-打包脚本检查 `app.pyw` 所在目录和当前 `PATH`。也可以用 `--ffmpeg-dir` 指定包含 `ffmpeg.exe` 和 `ffprobe.exe` 的 `bin` 目录。生成文件位于 `python/dist`。
+构建完整版时，打包脚本检查 `app.pyw` 所在目录和当前 `PATH`，也可以用 `--ffmpeg-dir` 指定包含 `ffmpeg.exe` 和 `ffprobe.exe` 的 `bin` 目录。构建轻量版只需 Python 和打包依赖。生成文件位于 `python/dist`。
 
 本次打包使用 Gyan FFmpeg 9.0.1 x64 full build，并内置该构建附带的许可证和说明。 [Windows 构建](https://github.com/GyanD/codexffmpeg/releases/tag/9.0.1) · [对应的 FFmpeg 源码](https://github.com/FFmpeg/FFmpeg/tree/bf1b838f2a)
 

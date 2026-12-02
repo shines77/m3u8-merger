@@ -193,15 +193,30 @@ class Job:
             if self.process is not None:
                 self.process.kill()
 
+    def spawn(self, command, errors):
+        restore = None
+        if os.name == "nt" and getattr(sys, "frozen", False):
+            bundle = Path(sys._MEIPASS)
+            if not Path(command[0]).is_relative_to(bundle):
+                import ctypes
+                set_dll_directory = ctypes.windll.kernel32.SetDllDirectoryW
+                if set_dll_directory(None):
+                    restore = set_dll_directory
+        try:
+            return subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=errors, text=True, encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        finally:
+            if restore is not None:
+                restore(str(bundle))
+
     def run(self, command, read_line=None):
         with tempfile.TemporaryFile() as errors:
             with self.lock:
                 self.check()
-                self.process = subprocess.Popen(
-                    command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                    stderr=errors, text=True, encoding="utf-8", errors="replace",
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
+                self.process = self.spawn(command, errors)
             process = self.process
             try:
                 with process:
@@ -218,7 +233,11 @@ class Job:
             self.check()
             end = errors.seek(0, os.SEEK_END)
             errors.seek(max(0, end - 12000))
-            diagnostic = errors.read().decode("utf-8", errors="replace").strip()
+            diagnostic = errors.read().decode("utf-8", errors="replace")
+            # SVT-AV1 sends its normal encoder banner straight to stderr.
+            diagnostic = "\n".join(
+                line for line in diagnostic.splitlines() if not line.startswith(("Svt[info]:", "Svt[warn]:"))
+            ).strip()
             if process.returncode or diagnostic:
                 raise MergeError(diagnostic or f"FFmpeg 退出，错误代码 {process.returncode}。")
             return output

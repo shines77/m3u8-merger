@@ -79,6 +79,8 @@ def track_options(settings, stream, index, encoders, original_rate):
             ]
         if encoder == "libx264":
             options += [f"-preset:{selector}", "fast"]
+        elif encoder == "libx265":
+            options += [f"-x265-params:{selector}", "log-level=0"]
         elif encoder == "libsvtav1":
             options += [f"-preset:{selector}", "8"]
         elif encoder == "libaom-av1":

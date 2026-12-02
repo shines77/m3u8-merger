@@ -1,4 +1,4 @@
-"""Regression test for independently encoded MPEG-TS segments."""
+"""Regression tests using generated media."""
 
 import json
 from pathlib import Path
@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from merger import Analysis, Job, MergeError, find_tools
+from transcode import TranscodeSettings
 
 
 class DiscontinuityTest(unittest.TestCase):
@@ -42,6 +43,40 @@ class DiscontinuityTest(unittest.TestCase):
             result = json.loads(info)
             self.assertEqual(int(result["streams"][0]["nb_frames"]), 40)
             self.assertAlmostEqual(float(result["format"]["duration"]), 4.0, places=1)
+
+
+class TranscodeTest(unittest.TestCase):
+    def test_av1_encoder_banner_does_not_abort_export(self):
+        try:
+            ffmpeg, ffprobe = find_tools()
+        except MergeError as exc:
+            self.skipTest(str(exc))
+        encoders = subprocess.check_output([ffmpeg, "-hide_banner", "-encoders"], text=True)
+        if "libsvtav1" not in encoders:
+            self.skipTest("requires libsvtav1")
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "test.m3u8"
+            output = root / "test-av1.mp4"
+            subprocess.run([
+                ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25",
+                "-f", "lavfi", "-i", "sine=frequency=500:sample_rate=32000", "-t", "1",
+                "-c:v", "mpeg2video", "-c:a", "aac", "-f", "hls", str(source),
+            ], check=True)
+            analysis = Analysis(source, Job())
+            try:
+                settings = TranscodeSettings("av1", (240, 320), "59.94", 400, "aac", 44100, 6, 256)
+                analysis.export(output, analysis.programs[0], settings, False, Job(), lambda _: None)
+            finally:
+                analysis.close()
+            data = subprocess.check_output([
+                ffprobe, "-v", "error", "-show_entries",
+                "stream=codec_name,width,height,avg_frame_rate,sample_rate,channel_layout", "-of", "json", str(output),
+            ], text=True)
+            video, audio = json.loads(data)["streams"]
+            self.assertEqual((video["codec_name"], video["width"], video["height"]), ("av1", 240, 320))
+            self.assertEqual(video["avg_frame_rate"], "60000/1001")
+            self.assertEqual((audio["sample_rate"], audio["channel_layout"]), ("44100", "5.1"))
 
 
 if __name__ == "__main__":
