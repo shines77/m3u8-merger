@@ -4,7 +4,6 @@
 using namespace merger;
 
 int wmain(int argc, wchar_t** argv) {
-    static_assert(sizeof(void*) == 4, "Win32 build required");
     if (argc != 2) return 2;
     Cancel cancel{false};
     const Status status = [](const Text&) {};
@@ -69,7 +68,8 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", customOutput, L"-f", L"null", L"-"}, cancel);
-        std::cout << "Win32: AAC remux, numbered output, preset/custom transcode and decode verified.\n"
+        std::cout << (sizeof(void*) == 8 ? "x64" : "x86")
+                  << ": AAC remux, numbered output, preset/custom transcode and decode verified.\n"
                   << info << '\n' << customInfo << '\n';
         return 0;
     } catch (const Error& error) {
