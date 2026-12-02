@@ -44,8 +44,22 @@ def validate_tool(name, path, job):
     return str(path)
 
 
+def startup_tools(current, app_dir, job):
+    result = {}
+    for name in TOOL_NAMES:
+        for path in (current.get(name), app_dir / f"{name}.exe"):
+            if not path:
+                continue
+            try:
+                result[name] = validate_tool(name, Path(path), job)
+                break
+            except (MergeError, OSError):
+                continue
+    return result
+
+
 def configure_tools(values, current, job, selected=None):
-    current = existing_tools(current)
+    existing = existing_tools(current)
     tools = {}
     changed = selected
     for name in TOOL_NAMES:
@@ -54,7 +68,8 @@ def configure_tools(values, current, job, selected=None):
             continue
         path = Path(value).absolute()
         if name != selected and current.get(name) == str(path):
-            tools[name] = str(path)
+            if name in existing:
+                tools[name] = existing[name]
         else:
             tools[name] = validate_tool(name, path, job)
             changed = changed or name

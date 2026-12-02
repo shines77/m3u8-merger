@@ -10,7 +10,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from ffmpeg_tools import TOOL_NAMES, configure_tools, existing_tools, load_tools, search_installations
+from ffmpeg_tools import TOOL_NAMES, configure_tools, existing_tools, load_tools, search_installations, startup_tools
 from merger import Analysis, Cancelled, Job
 from transcode import H264_AAC, TranscodeSettings
 from transcode_dialog import settings_dialog
@@ -106,17 +106,21 @@ class MergerWindow:
         footer.grid(row=2, column=0, sticky="ew")
         footer.columnconfigure(0, weight=1)
         self.bar = ttk.Progressbar(footer, maximum=100)
-        self.bar.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 9))
-        ttk.Label(footer, textvariable=self.status, wraplength=590).grid(row=1, column=0, columnspan=3, sticky="w")
+        self.bar.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 9))
+        ttk.Label(footer, textvariable=self.status, wraplength=590).grid(row=1, column=0, columnspan=4, sticky="w")
         ttk.Label(footer, textvariable=self.warning, foreground="#855300", wraplength=590).grid(
-            row=2, column=0, columnspan=3, sticky="w"
+            row=2, column=0, columnspan=4, sticky="w"
         )
-        self.play_button = ttk.Button(footer, text="播放 MP4", command=self.play_export, state="disabled")
-        self.play_button.grid(row=3, column=0, sticky="e", padx=(0, 6), pady=(12, 0))
+        self.folder_button = ttk.Button(
+            footer, text="打开输出文件夹", command=lambda: self.open_export(folder=True), state="disabled",
+        )
+        self.folder_button.grid(row=3, column=0, sticky="e", padx=(0, 6), pady=(12, 0))
+        self.play_button = ttk.Button(footer, text="播放 MP4", command=self.open_export, state="disabled")
+        self.play_button.grid(row=3, column=1, padx=(0, 6), pady=(12, 0))
         self.cancel_button = ttk.Button(footer, text="取消", command=self.cancel, state="disabled")
-        self.cancel_button.grid(row=3, column=1, padx=(0, 6), pady=(12, 0))
+        self.cancel_button.grid(row=3, column=2, padx=(0, 6), pady=(12, 0))
         self.export_button = ttk.Button(footer, text="导出 MP4", command=self.export, state="disabled")
-        self.export_button.grid(row=3, column=2, pady=(12, 0))
+        self.export_button.grid(row=3, column=3, pady=(12, 0))
         self.source.trace_add("write", self.source_changed)
         self.mode.trace_add("write", self.suggest_output)
         for field in self.tool_paths.values():
@@ -125,7 +129,14 @@ class MergerWindow:
         self.source_entry.bind("<Return>", lambda _: self.analyze() if self.job is None else None)
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.poll_timer = root.after(80, self.poll)
-        self.startup_prompt = root.after_idle(self.search_tools) if light and len(self.tools) < len(TOOL_NAMES) else None
+        self.startup_prompt = root.after_idle(self.check_startup_tools) if light else None
+
+    def check_startup_tools(self):
+        self.startup_prompt = None
+        self.start_job(
+            "startup_tools", "正在检查工具配置…",
+            lambda job: startup_tools(self.tools, application_directory(), job), animated=True,
+        )
 
     def add_tools_controls(self, form):
         self.tools = load_tools(self.tools_history)
@@ -283,6 +294,7 @@ class MergerWindow:
         self.cancel_button["state"] = "normal" if busy else "disabled"
         can_play = not busy and self.last_export is not None and hasattr(os, "startfile")
         self.play_button["state"] = "normal" if can_play else "disabled"
+        self.folder_button["state"] = "normal" if can_play else "disabled"
 
     def refresh_export_button(self):
         ready = self.analysis and self.job is None and self.entered_tools() == self.tools
@@ -337,19 +349,18 @@ class MergerWindow:
 
         self.start_job("exported", "正在导出 MP4…", work, animated=analysis.duration is None)
 
-    def play_export(self):
+    def open_export(self, folder=False):
         path = self.last_export
         if path is None:
             return
-        if not path.is_file():
-            self.last_export = None
-            self.refresh_controls()
-            messagebox.showerror("无法播放", "已导出的 MP4 文件已移动或删除。", parent=self.root)
+        target = path.parent if folder else path
+        if not (target.is_dir() if folder else target.is_file()):
+            messagebox.showerror("无法打开", "输出文件或文件夹已移动或删除。", parent=self.root)
             return
         try:
-            os.startfile(str(path), "open")
+            os.startfile(str(target), "open")
         except OSError as exc:
-            messagebox.showerror("无法播放", f"Windows 无法打开此 MP4 文件。\n{exc}", parent=self.root)
+            messagebox.showerror("无法打开", f"Windows 无法打开所选路径。\n{exc}", parent=self.root)
 
     def start_job(self, event, label, work, animated):
         job = self.job = Job()
@@ -406,7 +417,7 @@ class MergerWindow:
             elif event == "exported":
                 self.last_export = value
                 self.status.set(f"已导出 {value}")
-            elif event == "tools":
+            elif event in {"tools", "startup_tools"}:
                 if value != self.tools and self.analysis:
                     self.source_changed()
                 self.tools = value
@@ -421,6 +432,8 @@ class MergerWindow:
                 missing = [f"{name}.exe" for name in TOOL_NAMES if name not in value]
                 if missing:
                     self.status.set(f"请输入 {' 和 '.join(missing)} 的路径，或点击「选择」。")
+                    if event == "startup_tools" and not self.closing:
+                        self.startup_prompt = self.root.after_idle(self.search_tools)
                 elif not self.closing and Path(self.source.get().strip().strip('"')).is_file():
                     self.analyze()
                 else:

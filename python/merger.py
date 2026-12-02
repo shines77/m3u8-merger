@@ -238,6 +238,7 @@ class Job:
             # SVT-AV1 sends its normal encoder banner straight to stderr.
             diagnostic = "\n".join(
                 line for line in diagnostic.splitlines() if not line.startswith(("Svt[info]:", "Svt[warn]:"))
+                and not (line.startswith("[libdav1d @ ") and "] Frame size limit reduced from " in line)
             ).strip()
             if process.returncode or diagnostic:
                 raise MergeError(diagnostic or f"FFmpeg 退出，错误代码 {process.returncode}。")
