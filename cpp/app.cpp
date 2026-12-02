@@ -144,6 +144,12 @@ public:
 protected:
     BOOL OnInitDialog() override {
         CDialog::OnInitDialog();
+        const auto icon = MAKEINTRESOURCE(IDI_APP);
+        const auto instance = AfxGetResourceHandle();
+        SetIcon(static_cast<HICON>(LoadImageW(instance, icon, IMAGE_ICON,
+            GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED)), TRUE);
+        SetIcon(static_cast<HICON>(LoadImageW(instance, icon, IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED)), FALSE);
         const auto base = environment(L"LOCALAPPDATA");
         if (!base.empty()) settingsFile_ = join(join(base, L"M3U8MergerCpp"), L"settings.ini");
         loadSettings();
@@ -153,7 +159,7 @@ protected:
         changing_ = false;
         combo(*this, IDC_MODE).AddString(L"原样封装");
         combo(*this, IDC_MODE).AddString(L"转码为 H.264 / AAC");
-        combo(*this, IDC_MODE).AddString(L"自定义转码");
+        combo(*this, IDC_MODE).AddString(L"自定义转码参数");
         combo(*this, IDC_MODE).SetCurSel(0);
         SendDlgItemMessage(IDC_PROGRESS, PBM_SETRANGE32, 0, 100);
         controls();

@@ -1,6 +1,7 @@
 #pragma once
 #define IDD_MAIN 100
 #define IDD_SETTINGS 101
+#define IDI_APP 102
 #define IDC_SOURCE 1000
 #define IDC_BROWSE 1001
 #define IDC_ANALYZE 1002
