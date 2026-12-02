@@ -87,7 +87,8 @@ protected:
         SetDlgItemText(IDC_HEIGHT, numberOption(result.height).c_str());
         showSize();
         CenterWindow(GetParent());
-        return TRUE;
+        GetDlgItem(IDOK)->SetFocus();
+        return FALSE;
     }
     BOOL OnCommand(WPARAM command, LPARAM sender) override {
         if (LOWORD(command) == IDC_RESOLUTION && HIWORD(command) == CBN_SELCHANGE) showSize();
@@ -216,12 +217,24 @@ protected:
         else if (id == IDC_SOURCE) analyze();
     }
     void OnCancel() override {
-        if (busy_) {
+        if (!busy_) CDialog::OnCancel();
+    }
+    afx_msg void OnClose() {
+        if (!busy_) {
+            OnCancel();
+            return;
+        }
+        if (closing_ || confirmingClose_) return;
+        confirmingClose_ = true;
+        const auto choice = MessageBox(L"正在运行中，关闭会丢失数据，确定要退出吗？", L"关闭窗口",
+                                       MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+        confirmingClose_ = false;
+        if (choice == IDYES) {
             closing_ = true;
             cancel_ = true;
             status(L"正在停止当前操作并关闭窗口…");
-            controls();
-        } else CDialog::OnCancel();
+        }
+        if (deferredResult_) finish(std::move(deferredResult_));
     }
     afx_msg LRESULT startup(WPARAM, LPARAM) {
         const auto configured = tools_;
@@ -240,11 +253,20 @@ protected:
         return 0;
     }
     afx_msg LRESULT done(WPARAM, LPARAM address) {
-        const std::unique_ptr<Result> result(reinterpret_cast<Result*>(address));
+        std::unique_ptr<Result> result(reinterpret_cast<Result*>(address));
+        // MessageBox processes posted messages while the close decision is pending.
+        if (confirmingClose_) deferredResult_ = std::move(result);
+        else finish(std::move(result));
+        return 0;
+    }
+    DECLARE_MESSAGE_MAP()
+
+private:
+    void finish(std::unique_ptr<Result> result) {
         worker_.join();
         busy_ = false;
         marquee(false);
-        if (closing_) { CDialog::OnCancel(); return 0; }
+        if (closing_) { CDialog::OnCancel(); return; }
         if (result->cancelled) status(L"操作已取消。");
         else if (!result->error.empty()) {
             status(L"处理失败。");
@@ -273,18 +295,16 @@ protected:
             }
         }
         controls();
-        return 0;
     }
-    DECLARE_MESSAGE_MAP()
 
-private:
     Tools tools_{};
     Text lastDirectory_, settingsFile_, suggested_, lastExport_;
     Settings custom_;
     std::unique_ptr<Analysis> analysis_;
+    std::unique_ptr<Result> deferredResult_;
     std::thread worker_;
     Cancel cancel_{false};
-    bool busy_ = false, closing_ = false, changing_ = false;
+    bool busy_ = false, closing_ = false, changing_ = false, confirmingClose_ = false;
 
     void loadSettings() {
         if (!isFile(settingsFile_)) return;
@@ -324,7 +344,7 @@ private:
             GetDlgItem(id)->EnableWindow(!busy_);
         GetDlgItem(IDC_PROGRAM)->EnableWindow(!busy_ && analysis_ != nullptr);
         GetDlgItem(IDC_EXPORT)->EnableWindow(!busy_ && analysis_ && readyTools() && enteredTools() == tools_);
-        GetDlgItem(IDC_CLOSE_WINDOW)->EnableWindow(!closing_);
+        GetDlgItem(IDC_CLOSE_WINDOW)->EnableWindow(!busy_);
         GetDlgItem(IDC_FOLDER)->EnableWindow(!busy_ && !lastExport_.empty());
         GetDlgItem(IDC_PLAY)->EnableWindow(!busy_ && !lastExport_.empty());
     }
@@ -411,7 +431,7 @@ private:
     void search() {
         if (busy_) return;
         if (MessageBox(L"要搜索已安装的 FFmpeg 和 FFprobe 吗？\n将检查 PATH、应用目录和常见安装位置。",
-                       L"搜索媒体工具", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return;
+                       L"搜索 FFmpeg 工具", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1) != IDYES) return;
         const auto values = enteredTools();
         begin(Task::Tools, L"正在搜索媒体工具…", false, [this, values](Result& result, const Cancel& cancel) {
             const auto configured = startupTools(values, appDirectory(), cancel);
@@ -491,7 +511,7 @@ private:
         Collision collision = Collision::Exclusive;
         if (exists(output)) {
             const auto text = output + L"\n\n选「是」覆盖原文件，选「否」使用递增文件名。";
-            const auto choice = MessageBox(text.c_str(), L"输出文件已存在", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON3);
+            const auto choice = MessageBox(text.c_str(), L"输出文件已存在", MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON2);
             if (choice == IDCANCEL) return;
             collision = choice == IDYES ? Collision::Replace : Collision::Numbered;
         }
@@ -516,6 +536,7 @@ private:
 };
 
 BEGIN_MESSAGE_MAP(MainDialog, CDialog)
+    ON_WM_CLOSE()
     ON_MESSAGE(StartupMessage, &MainDialog::startup)
     ON_MESSAGE(StatusMessage, &MainDialog::showStatus)
     ON_MESSAGE(ProgressMessage, &MainDialog::showProgress)
