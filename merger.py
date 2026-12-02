@@ -1,0 +1,303 @@
+"""Prepare local HLS playlists and export the chosen program with FFmpeg."""
+
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+from urllib.parse import parse_qs, unquote, urlsplit
+
+
+class MergeError(Exception):
+    pass
+
+
+class Cancelled(Exception):
+    pass
+
+
+ATTRIBUTE = re.compile(r'(?:^|,)([A-Z0-9-]+)=("[^"]*"|[^,]*)')
+VARIABLE = re.compile(r'\{\$([A-Za-z0-9_-]+)\}')
+DRIVE = re.compile(r'^[A-Za-z]:[/\\]')
+
+
+def attributes(value):
+    return {match[1]: match[2].strip('"') for match in ATTRIBUTE.finditer(value)}
+
+
+def local_path(uri, parent):
+    if DRIVE.match(uri):
+        candidates = [uri.split("?", 1)[0]]
+    else:
+        parsed = urlsplit(uri)
+        if parsed.scheme.lower() == "file" and parsed.netloc.lower() in ("", "localhost"):
+            candidates = [parsed.path]
+            if os.name == "nt" and DRIVE.match(parsed.path[1:]):
+                candidates = [parsed.path[1:]]
+        elif not parsed.scheme and not parsed.netloc:
+            candidates = [uri, parsed.path]
+        else:
+            raise MergeError(f"仅支持本地资源：{uri}")
+    for candidate in candidates:
+        for name in dict.fromkeys((unquote(candidate), candidate)):
+            if not name or name.startswith(("//", "\\\\")):
+                continue
+            path = (parent / name).resolve()
+            if not path.as_posix().startswith("//") and path.is_file():
+                return path
+    raise MergeError(f"{parent.name} 中引用的本地文件不存在：{uri}")
+
+
+class Playlist:
+    def __init__(self, folder, job):
+        self.folder = Path(folder)
+        self.job = job
+        self.resources = set()
+        self.warnings = set()
+        self.cache = {}
+        self.next_index = 0
+
+    def prepare(self, source, inherited=None, query="", ancestors=()):
+        self.job.check()
+        if source in ancestors:
+            raise MergeError(f"播放列表存在循环引用：{source.name}")
+        inherited = inherited or {}
+        cache_key = source, tuple(sorted(inherited.items())), query
+        if cache_key in self.cache:
+            return self.cache[cache_key]
+        self.resources.add(source)
+        try:
+            lines = source.read_text(encoding="utf-8-sig").splitlines()
+        except UnicodeDecodeError as exc:
+            raise MergeError(f"播放列表需要使用 UTF-8：{source.name}") from exc
+        if not lines or lines[0].strip() != "#EXTM3U":
+            raise MergeError(f"缺少 #EXTM3U 播放列表头：{source.name}")
+        output = self.folder / f"{self.next_index}.m3u8"
+        self.next_index += 1
+        variables = {}
+        result = ["#EXTM3U"]
+        next_variant = False
+        master = False
+        segments = 0
+        closed = False
+
+        def resolve(uri, playlist=False):
+            path = local_path(uri, source.parent)
+            if "\n" in str(path) or "\r" in str(path):
+                raise MergeError("播放列表引用的路径不能包含换行符。")
+            if playlist:
+                return self.prepare(path, variables, urlsplit(uri).query, (*ancestors, source)).as_posix()
+            self.resources.add(path)
+            return path.as_posix()
+
+        def substitute(match):
+            name = match[1]
+            if name not in variables:
+                raise MergeError(f"{source.name} 中的 HLS 变量未定义：{name}")
+            return variables[name]
+
+        query_params = parse_qs(query, keep_blank_values=True)
+        for raw in lines[1:]:
+            self.job.check()
+            line = raw.strip()
+            if not line:
+                continue
+            if not line.startswith("#"):
+                result.append(resolve(VARIABLE.sub(substitute, line), next_variant))
+                if not next_variant:
+                    segments += 1
+                next_variant = False
+                continue
+            if not line.startswith("#EXT"):
+                continue
+            tag, _, value = line.partition(":")
+            if tag == "#EXT-X-DEFINE":
+                attrs = attributes(value)
+                if "NAME" in attrs and "VALUE" in attrs:
+                    variables[attrs["NAME"]] = VARIABLE.sub(substitute, attrs["VALUE"])
+                elif attrs.get("IMPORT") in inherited:
+                    name = attrs["IMPORT"]
+                    variables[name] = inherited[name]
+                elif attrs.get("QUERYPARAM") in query_params:
+                    name = attrs["QUERYPARAM"]
+                    variables[name] = query_params[name][0]
+                else:
+                    raise MergeError(f"{source.name} 中的变量缺少上级定义或 URI 查询参数。")
+                continue
+            if tag in {"#EXT-X-GAP", "#EXT-X-SKIP"}:
+                raise MergeError(f"{source.name} 包含缺失片段或增量更新（{tag}），需要完整播放列表。")
+            if tag == "#EXT-X-PART":
+                self.warnings.add("低延迟 HLS 只导出播放列表中已列出完整 URI 的片段。")
+                continue
+            if tag in {"#EXT-X-PRELOAD-HINT", "#EXT-X-RENDITION-REPORT", "#EXT-X-SERVER-CONTROL",
+                       "#EXT-X-PART-INF", "#EXT-X-CONTENT-STEERING", "#EXT-X-SESSION-DATA",
+                       "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-IMAGE-STREAM-INF"}:
+                continue
+            if tag == "#EXT-X-STREAM-INF":
+                master = next_variant = True
+            if tag == "#EXT-X-ENDLIST":
+                closed = True
+            value = VARIABLE.sub(substitute, value)
+            if tag in {"#EXT-X-KEY", "#EXT-X-SESSION-KEY"}:
+                attrs = attributes(value)
+                method = attrs.get("METHOD")
+                if method not in {"NONE", "AES-128", "SAMPLE-AES"} or attrs.get("KEYFORMAT", "identity") != "identity":
+                    raise MergeError(f"{source.name} 使用了不支持的加密方式或 DRM（{method or '未知'}）。")
+                if method != "NONE" and not attrs.get("URI"):
+                    raise MergeError(f"{source.name} 缺少本地密钥 URI。")
+                if tag == "#EXT-X-SESSION-KEY":
+                    continue
+            if tag in {"#EXT-X-MEDIA", "#EXT-X-MAP", "#EXT-X-KEY"}:
+                matches = list(ATTRIBUTE.finditer(value))
+                for match in reversed(matches):
+                    if match[1] == "URI":
+                        path = resolve(match[2].strip('"'), tag == "#EXT-X-MEDIA")
+                        if '"' in path:
+                            raise MergeError("URI 属性引用的路径不能包含双引号。")
+                        value = value[:match.start(2)] + f'"{path}"' + value[match.end(2):]
+            result.append(tag + (":" + value if ":" in line else ""))
+        if next_variant or (not master and not segments):
+            raise MergeError(f"播放列表没有可导出的完整片段或变体：{source.name}")
+        if not master and not closed:
+            result.append("#EXT-X-ENDLIST")
+            self.warnings.add("播放列表尚未结束，导出当前本地快照中的完整片段。")
+        output.write_text("\n".join(result) + "\n", encoding="utf-8")
+        self.cache[cache_key] = output
+        return output
+
+
+class Job:
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self.lock = threading.Lock()
+        self.process = None
+
+    def check(self):
+        if self.cancelled.is_set():
+            raise Cancelled()
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled.set()
+            if self.process is not None:
+                self.process.kill()
+
+    def run(self, command, progress=None):
+        with tempfile.TemporaryFile() as errors:
+            with self.lock:
+                self.check()
+                self.process = subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=errors, text=True, encoding="utf-8", errors="replace",
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            process = self.process
+            try:
+                with process:
+                    if progress is None:
+                        output, _ = process.communicate()
+                    else:
+                        for line in process.stdout:
+                            if line.startswith("out_time_us="):
+                                value = line.partition("=")[2].strip()
+                                if value.lstrip("-").isdigit():
+                                    progress(int(value) / 1_000_000)
+                        process.wait()
+                        output = ""
+            finally:
+                with self.lock:
+                    self.process = None
+            self.check()
+            end = errors.seek(0, os.SEEK_END)
+            errors.seek(max(0, end - 12000))
+            diagnostic = errors.read().decode("utf-8", errors="replace").strip()
+            if process.returncode or diagnostic:
+                raise MergeError(diagnostic or f"FFmpeg 退出，错误代码 {process.returncode}。")
+            return output
+
+
+def find_tools():
+    tools = []
+    for name in ("ffmpeg", "ffprobe"):
+        nearby = Path(__file__).with_name(name + (".exe" if os.name == "nt" else ""))
+        executable = str(nearby) if nearby.is_file() else shutil.which(name)
+        if not executable:
+            raise MergeError(f"找不到 {name}。请将 FFmpeg 的 bin 目录加入 PATH，或将两个程序放在应用目录。")
+        tools.append(executable)
+    return tools
+
+
+class Analysis:
+    def __init__(self, source, job):
+        self.ffmpeg, ffprobe = find_tools()
+        self.temp = tempfile.TemporaryDirectory(prefix="hls-merger-")
+        try:
+            playlist = Playlist(self.temp.name, job)
+            prepared = playlist.prepare(source.resolve())
+            demuxer = job.run([ffprobe, "-hide_banner", "-loglevel", "error", "-h", "demuxer=hls"])
+            self.input_options = ["-protocol_whitelist", "file,crypto", "-allowed_extensions", "ALL"]
+            if "-allowed_segment_extensions" in demuxer:
+                self.input_options += ["-allowed_segment_extensions", "ALL"]
+            if "-extension_picky" in demuxer:
+                self.input_options += ["-extension_picky", "0"]
+            self.input_options += ["-f", "hls", "-i", str(prepared)]
+            info = json.loads(job.run([
+                ffprobe, "-v", "error", *self.input_options, "-show_programs", "-show_format", "-of", "json",
+            ]))
+            self.resources = playlist.resources
+            self.warnings = sorted(playlist.warnings)
+            self.programs = [p for p in info.get("programs", []) if any(
+                s["codec_type"] in {"video", "audio"} for s in p.get("streams", [])
+            )]
+            self.programs.sort(key=program_quality, reverse=True)
+            if not self.programs:
+                raise MergeError("播放列表中未找到可导出的视频或音频流。")
+            duration = float(info.get("format", {}).get("duration", "nan"))
+            self.duration = duration if math.isfinite(duration) and duration > 0 else None
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        self.temp.cleanup()
+
+    def export(self, destination, program, encode, overwrite, job, progress):
+        destination = destination.resolve()
+        if destination in self.resources:
+            raise MergeError("输出路径与播放列表引用的源文件相同。")
+        if destination.exists() and not overwrite:
+            raise MergeError("输出文件已存在。")
+        with tempfile.TemporaryDirectory(prefix=".hls-export-", dir=destination.parent) as folder:
+            temporary = Path(folder) / "export.mp4"
+            command = [
+                self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
+                "-progress", "pipe:1", "-nostats", *self.input_options,
+            ]
+            for stream in program["streams"]:
+                if stream["codec_type"] in {"video", "audio"}:
+                    command += ["-map", f'0:{stream["index"]}']
+                elif stream["codec_type"] == "subtitle" and stream.get("codec_name") in {"webvtt", "mov_text"}:
+                    command += ["-map", f'0:{stream["index"]}']
+            command += ["-c", "copy", "-c:s", "mov_text"]
+            if encode:
+                command += ["-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"]
+            job.run([*command, "-movflags", "+faststart", str(temporary)], progress)
+            if not temporary.is_file() or not temporary.stat().st_size:
+                raise MergeError("未生成有效的 MP4 文件。")
+            with job.lock:
+                job.check()
+                if overwrite:
+                    os.replace(temporary, destination)
+                elif os.name == "nt":
+                    temporary.rename(destination)
+                else:
+                    os.link(temporary, destination)
+
+
+def program_quality(program):
+    area = max((s.get("width", 0) * s.get("height", 0) for s in program["streams"]), default=0)
+    return area, int(program.get("tags", {}).get("variant_bitrate", "0"))
