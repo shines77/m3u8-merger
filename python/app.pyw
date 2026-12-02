@@ -1,12 +1,18 @@
 """Windows-friendly Tkinter entry point for the local HLS merger."""
 
+import os
 from pathlib import Path
 import queue
+import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from merger import Analysis, Cancelled, Job
+
+
+def application_directory():
+    return Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 
 
 def program_label(program):
@@ -41,6 +47,13 @@ class MergerWindow:
         self.status = tk.StringVar(value="请选择本地 M3U8 播放列表。")
         self.warning = tk.StringVar()
         self.suggested_output = ""
+        app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home())
+        self.playlist_history = app_data / "M3U8Merger" / "last-playlist-directory.txt"
+        try:
+            saved_directory = self.playlist_history.read_text(encoding="utf-8")
+            self.playlist_directory = Path(saved_directory) if saved_directory else application_directory()
+        except (OSError, UnicodeError):
+            self.playlist_directory = application_directory()
 
         root.title("本地 M3U8 转 MP4")
         root.minsize(650, 370)
@@ -91,10 +104,18 @@ class MergerWindow:
         return entry, button
 
     def pick_source(self):
+        initial_directory = self.playlist_directory if self.playlist_directory.is_dir() else application_directory()
         path = filedialog.askopenfilename(
-            parent=self.root, filetypes=[("HLS 播放列表", "*.m3u8 *.m3u"), ("所有文件", "*")]
+            parent=self.root, initialdir=str(initial_directory),
+            filetypes=[("HLS 播放列表", "*.m3u8 *.m3u"), ("所有文件", "*")],
         )
         if path:
+            self.playlist_directory = Path(path).parent
+            try:
+                self.playlist_history.parent.mkdir(parents=True, exist_ok=True)
+                self.playlist_history.write_text(str(self.playlist_directory), encoding="utf-8")
+            except OSError:
+                pass
             self.source.set(path)
             self.analyze()
 

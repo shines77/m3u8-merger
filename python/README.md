@@ -6,15 +6,15 @@ Windows 图形工具。选择本地 HLS 播放列表，按播放列表的顺序�
 
 1. 安装带 Tkinter 的 [Python](https://www.python.org/downloads/windows/)。
 2. 安装 [FFmpeg](https://ffmpeg.org/download.html)。把同一套构建的 `ffmpeg.exe` 和 `ffprobe.exe` 所在目录加入 `PATH`，或把它们放到 `app.pyw` 旁边。转码模式需要带 `libx264` 的构建。
-3. 双击 `app.pyw`，或在项目目录运行以下命令。
+3. 双击 `python/app.pyw`，或在仓库根目录运行以下命令。
 
 ```powershell
-python app.pyw
+python python/app.pyw
 ```
 
 ## 导出
 
-1. 用「浏览」选择入口列表，或粘贴路径后点击「分析列表」。
+1. 用「浏览」选择入口列表，或粘贴路径后点击「分析列表」。首次浏览从应用所在目录打开，之后记住上次选择的目录。
 2. 选择画质和轨道。主列表有多个节目时，默认选分辨率最高的节目，同分辨率时选码率最高的节目。
 3. 默认使用「原样封装」以保留音视频编码。播放器不兼容源编码时，可选择「转码为 H.264 / AAC」。
 4. 选择输出位置，点击「导出 MP4」。替换已有文件需要确认。取消或处理失败时，原有输出会保留。
