@@ -11,6 +11,7 @@ from transcode import (
 
 def settings_dialog(parent, current):
     window = tk.Toplevel(parent)
+    window.withdraw()
     window.title("转码设置")
     window.transient(parent)
     content = ttk.Frame(window, padding=16)
@@ -104,7 +105,14 @@ def settings_dialog(parent, current):
     ttk.Button(buttons, text="确定", command=accept).pack(side="left")
     window.bind("<Escape>", lambda _: window.destroy())
     window.resizable(False, False)
-    window.wait_visibility()
+    parent.update_idletasks()
+    x = parent.winfo_x() + (parent.winfo_width() - window.winfo_reqwidth()) // 2
+    y = parent.winfo_y() + (parent.winfo_height() - window.winfo_reqheight()) // 2
+    window.geometry(f"+{x}+{y}")
+    window.deiconify()
+    window.update_idletasks()
+    if not window.winfo_viewable():
+        window.wait_visibility()
     window.grab_set()
     window.wait_window()
     return result
