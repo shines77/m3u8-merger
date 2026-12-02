@@ -60,6 +60,7 @@ class Playlist:
         self.warnings = set()
         self.cache = {}
         self.next_index = 0
+        self.discontinuous = False
 
     def prepare(self, source, inherited=None, query="", ancestors=()):
         self.job.check()
@@ -141,6 +142,8 @@ class Playlist:
                 master = next_variant = True
             if tag == "#EXT-X-ENDLIST":
                 closed = True
+            if tag == "#EXT-X-DISCONTINUITY":
+                self.discontinuous = True
             value = VARIABLE.sub(substitute, value)
             if tag in {"#EXT-X-KEY", "#EXT-X-SESSION-KEY"}:
                 attrs = attributes(value)
@@ -250,6 +253,7 @@ class Analysis:
             ]))
             self.resources = playlist.resources
             self.warnings = sorted(playlist.warnings)
+            self.discontinuous = playlist.discontinuous
             self.programs = [p for p in info.get("programs", []) if any(
                 s["codec_type"] in {"video", "audio"} for s in p.get("streams", [])
             )]
@@ -273,10 +277,11 @@ class Analysis:
             raise MergeError("输出文件已存在。")
         with tempfile.TemporaryDirectory(prefix=".hls-export-", dir=destination.parent) as folder:
             temporary = Path(folder) / "export.mp4"
-            command = [
-                self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror",
-                "-progress", "pipe:1", "-nostats", *self.input_options,
-            ]
+            command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
+            # Independently encoded TS segments can reset continuity counters at a declared boundary.
+            if not self.discontinuous:
+                command.append("-xerror")
+            command += ["-progress", "pipe:1", "-nostats", *self.input_options]
             for stream in program["streams"]:
                 if stream["codec_type"] in {"video", "audio"}:
                     command += ["-map", f'0:{stream["index"]}']
