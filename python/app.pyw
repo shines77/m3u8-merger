@@ -10,7 +10,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from ffmpeg_tools import TOOL_NAMES, configure_tool, existing_tools, load_tools, search_installations
+from ffmpeg_tools import TOOL_NAMES, configure_tools, existing_tools, load_tools, search_installations
 from merger import Analysis, Cancelled, Job
 from transcode import H264_AAC, TranscodeSettings
 from transcode_dialog import settings_dialog
@@ -65,6 +65,8 @@ class MergerWindow:
         self.light = light
         self.tools = {}
         self.tools_buttons = ()
+        self.tool_paths = {}
+        self.tool_entries = {}
         try:
             saved_directory = self.playlist_history.read_text(encoding="utf-8")
             self.playlist_directory = Path(saved_directory) if saved_directory else application_directory()
@@ -81,7 +83,9 @@ class MergerWindow:
         form.grid(row=1, column=0, sticky="ew")
         form.columnconfigure(1, weight=1)
         self.source_entry, self.source_button = self.path_field(form, 0, "播放列表", self.source, self.pick_source)
-        self.output_entry, self.output_button = self.path_field(form, 3, "输出文件", self.destination, self.pick_output)
+        self.output_entry, self.output_button = self.path_field(
+            form, 3, "输出文件", self.destination, self.pick_output, show_tail=True,
+        )
         self.scan_button = ttk.Button(form, text="分析列表", command=self.analyze)
         self.scan_button.grid(row=0, column=3, padx=(6, 0))
         ttk.Label(form, text="画质与轨道").grid(row=1, column=0, sticky="w", pady=7)
@@ -112,6 +116,8 @@ class MergerWindow:
         self.export_button.grid(row=3, column=2, pady=(12, 0))
         self.source.trace_add("write", self.source_changed)
         self.mode.trace_add("write", self.suggest_output)
+        for field in self.tool_paths.values():
+            field.trace_add("write", self.tool_path_changed)
         self.program_box.bind("<<ComboboxSelected>>", self.suggest_output)
         self.source_entry.bind("<Return>", lambda _: self.analyze() if self.job is None else None)
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -120,25 +126,40 @@ class MergerWindow:
 
     def add_tools_controls(self, form):
         self.tools = load_tools(self.tools_history)
-        self.tools_status = {}
         buttons = []
         for row, (name, label) in enumerate(zip(TOOL_NAMES, ("FFmpeg", "FFprobe")), 4):
-            ttk.Label(form, text=label).grid(row=row, column=0, sticky="w", pady=7)
-            status = tk.StringVar(value=self.tools.get(name, "未设置"))
-            self.tools_status[name] = status
-            ttk.Label(form, textvariable=status, wraplength=350, justify="left").grid(
-                row=row, column=1, sticky="ew", padx=(10, 6), pady=4
+            field = tk.StringVar(value=self.tools.get(name, ""))
+            entry, button = self.path_field(
+                form, row, label, field, lambda tool=name: self.choose_tool(tool),
+                button_text="选择…", show_tail=True,
             )
-            button = ttk.Button(form, text="选择…", command=lambda tool=name: self.choose_tool(tool))
-            button.grid(row=row, column=2)
+            entry.bind("<Return>", lambda _, tool=name: self.apply_tools(self.entered_tools(), tool))
+            self.tool_paths[name] = field
+            self.tool_entries[name] = entry
             buttons.append(button)
         search = ttk.Button(form, text="搜索…", command=self.search_tools)
-        search.grid(row=4, column=3, rowspan=2, padx=(6, 0))
+        search.grid(row=4, column=3, padx=(6, 0))
         self.tools_buttons = (*buttons, search)
 
+    def entered_tools(self):
+        values = {name: field.get().strip().strip('"') for name, field in self.tool_paths.items()}
+        return {name: value for name, value in values.items() if value}
+
+    def tool_path_changed(self, *_):
+        self.refresh_export_button()
+        if self.job is None and self.entered_tools() != self.tools:
+            self.status.set("按 Enter 应用工具路径，或点击「分析列表」。")
+
+    def apply_tools(self, values, selected=None):
+        if self.job is None:
+            self.start_job(
+                "tools", "正在验证工具路径…",
+                lambda job: configure_tools(values, self.tools, job, selected), animated=True,
+            )
+
     def choose_tool(self, name):
-        current = existing_tools(self.tools)
-        recent = current.get(name) or next(iter(current.values()), None)
+        values = self.entered_tools()
+        recent = values.get(name) or next(iter(values.values()), None)
         initial = Path(recent).parent if recent else application_directory()
         filename = f"{name}.exe"
         selected = filedialog.askopenfilename(
@@ -146,10 +167,8 @@ class MergerWindow:
             filetypes=[(filename, filename), ("可执行文件", "*.exe")],
         )
         if selected:
-            self.start_job(
-                "tools", f"正在验证 {filename}…",
-                lambda job: configure_tool(name, Path(selected).absolute(), current, job), animated=True,
-            )
+            values[name] = selected
+            self.apply_tools(values, name)
 
     def search_tools(self):
         if self.job or self.closing:
@@ -157,24 +176,30 @@ class MergerWindow:
         approved = messagebox.askyesno(
             "搜索 FFmpeg",
             "要搜索已安装的 FFmpeg 和 FFprobe 吗？\n"
-            "将检查 PATH、应用目录和常见安装位置。也可以点击各自的「选择」指定文件。",
+            "将检查 PATH、应用目录和常见安装位置。也可以直接输入路径或点击「选择」。",
             parent=self.root,
         )
         if approved:
+            values = self.entered_tools()
+
             def work(job):
+                current = configure_tools(values, self.tools, job) if values != self.tools else self.tools
                 return search_installations(
-                    application_directory(), self.tools, job,
+                    application_directory(), current, job,
                     lambda index, total: self.events.put(("search_progress", (index, total))),
                 )
             self.start_job("tools", "正在搜索 FFmpeg…", work, animated=False)
         elif len(self.tools) < len(TOOL_NAMES):
-            self.status.set("请点击「选择」指定缺少的工具文件。")
+            self.status.set("请输入缺少的工具路径，或点击「选择」。")
 
-    def path_field(self, form, row, caption, value, command):
+    def path_field(self, form, row, caption, value, command, *, button_text="浏览…", show_tail=False):
         ttk.Label(form, text=caption).grid(row=row, column=0, sticky="w", pady=7)
         entry = ttk.Entry(form, textvariable=value)
         entry.grid(row=row, column=1, sticky="ew", padx=(10, 6))
-        button = ttk.Button(form, text="浏览…", command=command)
+        if show_tail:
+            entry.bind("<FocusOut>", lambda _: entry.xview_moveto(1.0))
+            entry.bind("<Configure>", lambda _: entry.xview_moveto(1.0) if self.root.focus_get() != entry else None)
+        button = ttk.Button(form, text=button_text, command=command)
         button.grid(row=row, column=2)
         return entry, button
 
@@ -202,6 +227,7 @@ class MergerWindow:
         )
         if path:
             self.destination.set(path)
+            self.output_entry.xview_moveto(1.0)
 
     def configure_transcode(self):
         chosen = settings_dialog(self.root, self.transcode_settings)
@@ -227,6 +253,7 @@ class MergerWindow:
         if path.name:
             self.suggested_output = str(path.with_name(f"{path.stem}{suffix}.mp4"))
             self.destination.set(self.suggested_output)
+            self.output_entry.xview_moveto(1.0)
 
     def source_changed(self, *_):
         if self.analysis:
@@ -243,13 +270,18 @@ class MergerWindow:
         busy = self.job is not None
         for widget in (
             self.source_entry, self.source_button, self.scan_button,
-            self.output_entry, self.output_button, self.settings_button, *self.tools_buttons,
+            self.output_entry, self.output_button, self.settings_button,
+            *self.tools_buttons, *self.tool_entries.values(),
         ):
             widget["state"] = "disabled" if busy else "normal"
         self.program_box["state"] = "readonly" if self.analysis and not busy else "disabled"
         self.mode_box["state"] = "disabled" if busy else "readonly"
-        self.export_button["state"] = "normal" if self.analysis and not busy else "disabled"
+        self.refresh_export_button()
         self.cancel_button["state"] = "normal" if busy else "disabled"
+
+    def refresh_export_button(self):
+        ready = self.analysis and self.job is None and self.entered_tools() == self.tools
+        self.export_button["state"] = "normal" if ready else "disabled"
 
     def analyze(self):
         path = Path(self.source.get().strip().strip('"'))
@@ -260,9 +292,13 @@ class MergerWindow:
         self.suggest_output()
         tools = None
         if self.light:
+            values = self.entered_tools()
+            if values != self.tools:
+                self.apply_tools(values)
+                return
             current = existing_tools(self.tools)
             if len(current) < len(TOOL_NAMES):
-                self.status.set("请先使用「选择」或「搜索」设置 FFmpeg 和 FFprobe。")
+                self.status.set("请先输入 FFmpeg 和 FFprobe 的路径，或使用「选择」和「搜索」。")
                 return
             tools = tuple(current[name] for name in TOOL_NAMES)
         self.start_job("analyzed", "正在分析播放列表…", lambda job: Analysis(path, job, tools), animated=True)
@@ -355,7 +391,8 @@ class MergerWindow:
                     self.source_changed()
                 self.tools = value
                 for name in TOOL_NAMES:
-                    self.tools_status[name].set(value.get(name, "未设置"))
+                    self.tool_paths[name].set(value.get(name, ""))
+                    self.tool_entries[name].xview_moveto(1.0)
                 try:
                     self.tools_history.parent.mkdir(parents=True, exist_ok=True)
                     self.tools_history.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
@@ -363,7 +400,7 @@ class MergerWindow:
                     pass
                 missing = [f"{name}.exe" for name in TOOL_NAMES if name not in value]
                 if missing:
-                    self.status.set(f"请点击「选择」指定 {' 和 '.join(missing)}。")
+                    self.status.set(f"请输入 {' 和 '.join(missing)} 的路径，或点击「选择」。")
                 elif not self.closing and Path(self.source.get().strip().strip('"')).is_file():
                     self.analyze()
                 else:

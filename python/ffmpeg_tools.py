@@ -44,13 +44,23 @@ def validate_tool(name, path, job):
     return str(path)
 
 
-def configure_tool(name, selected, current, job):
-    tools = existing_tools(current)
-    tools[name] = validate_tool(name, selected, job)
-    for other in TOOL_NAMES:
-        if other in tools:
+def configure_tools(values, current, job, selected=None):
+    current = existing_tools(current)
+    tools = {}
+    changed = selected
+    for name in TOOL_NAMES:
+        value = values.get(name)
+        if not value:
             continue
-        sibling = selected.with_name(f"{other}.exe")
+        path = Path(value).absolute()
+        if name != selected and current.get(name) == str(path):
+            tools[name] = str(path)
+        else:
+            tools[name] = validate_tool(name, path, job)
+            changed = changed or name
+    if len(tools) == 1 and changed in tools:
+        other = next(name for name in TOOL_NAMES if name not in tools)
+        sibling = Path(tools[changed]).with_name(f"{other}.exe")
         try:
             tools[other] = validate_tool(other, sibling, job)
         except (MergeError, OSError):
