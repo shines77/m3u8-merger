@@ -1,0 +1,29 @@
+# 本地 M3U8 转 MP4
+
+Windows 图形工具。选择本地 HLS 播放列表，按播放列表的顺序将片段导出为一个 MP4。片段和初始化段可以放在不同的子目录中。
+
+## 启动
+
+1. 安装带 Tkinter 的 [Python](https://www.python.org/downloads/windows/)。
+2. 安装 [FFmpeg](https://ffmpeg.org/download.html)。把同一套构建的 `ffmpeg.exe` 和 `ffprobe.exe` 所在目录加入 `PATH`，或把它们放到 `app.pyw` 旁边。转码模式需要带 `libx264` 的构建。
+3. 双击 `app.pyw`，或在项目目录运行以下命令。
+
+```powershell
+python app.pyw
+```
+
+## 导出
+
+1. 用「浏览」选择入口列表，或粘贴路径后点击「分析列表」。
+2. 选择画质和轨道。主列表有多个节目时，默认选分辨率最高的节目，同分辨率时选码率最高的节目。
+3. 默认使用「原样封装」以保留音视频编码。播放器不兼容源编码时，可选择「转码为 H.264 / AAC」。
+4. 选择输出位置，点击「导出 MP4」。替换已有文件需要确认。取消或处理失败时，原有输出会保留。
+
+## 格式与验证
+
+- 支持本地媒体列表、主列表、独立音轨、MPEG-TS、分片 MP4/CMAF、初始化段、字节范围、时间戳不连续标签和纯音频。按片段内容探测容器，文件后缀可以和容器不同。
+- 支持本地密钥的 AES-128。使用本地密钥的 SAMPLE-AES、可识别的媒体编码和 WebVTT 字幕依赖 FFmpeg 构建的支持。可识别的 WebVTT 文本字幕导出为 MP4 文本轨。
+- 未结束的本地列表导出当前快照。低延迟 HLS 只导出已有的完整片段。远程资源、DRM、带缺口的列表和只含增量更新的列表需要先取得完整、可离线读取的素材。
+- 已用 FFmpeg 9.0.1 验证 `samples/video-01/index.m3u8` 导出 AAC 音频 MP4，约 68.5 秒。`samples/video-02/index.m3u8` 导出 1080p AV1 视频和 AAC 音频 MP4，约 44 秒。
+
+格式参考 [RFC 8216](https://datatracker.ietf.org/doc/html/rfc8216) 和 [FFmpeg HLS 解复用器文档](https://ffmpeg.org/ffmpeg-formats.html#hls-1)。

@@ -1,0 +1,228 @@
+"""Windows-friendly Tkinter entry point for the local HLS merger."""
+
+from pathlib import Path
+import queue
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from merger import Analysis, Cancelled, Job
+
+
+def program_label(program):
+    tracks = []
+    for stream in program["streams"]:
+        kind = stream["codec_type"]
+        codec = stream.get("codec_name", "未知").upper()
+        if kind == "video":
+            tracks.append(f'{stream.get("width", 0)}×{stream.get("height", 0)} {codec}')
+        elif kind == "audio":
+            language = stream.get("tags", {}).get("language")
+            tracks.append(f"{codec} 音频" + (f"（{language}）" if language else ""))
+        elif kind == "subtitle" and stream.get("codec_name") in {"webvtt", "mov_text"}:
+            tracks.append("文本字幕")
+    bitrate = int(program.get("tags", {}).get("variant_bitrate", "0"))
+    if bitrate:
+        tracks.append(f"{bitrate / 1000:,.0f} kb/s")
+    return f'节目 {program["program_id"] + 1} · ' + " / ".join(tracks)
+
+
+class MergerWindow:
+    def __init__(self, root):
+        self.root = root
+        self.analysis = None
+        self.job = None
+        self.closing = False
+        self.events = queue.Queue()
+        self.source = tk.StringVar()
+        self.destination = tk.StringVar()
+        self.program = tk.StringVar()
+        self.mode = tk.StringVar(value="原样封装")
+        self.status = tk.StringVar(value="请选择本地 M3U8 播放列表。")
+        self.warning = tk.StringVar()
+        self.suggested_output = ""
+
+        root.title("本地 M3U8 转 MP4")
+        root.minsize(650, 370)
+        root.columnconfigure(0, weight=1)
+        ttk.Label(root, text="本地 M3U8 转 MP4", font=("Microsoft YaHei UI", 20, "bold")).grid(
+            row=0, column=0, sticky="w", padx=24, pady=(20, 16)
+        )
+        form = ttk.Frame(root, padding=(24, 0))
+        form.grid(row=1, column=0, sticky="ew")
+        form.columnconfigure(1, weight=1)
+        self.source_entry, self.source_button = self.path_field(form, 0, "播放列表", self.source, self.pick_source)
+        self.output_entry, self.output_button = self.path_field(form, 3, "输出文件", self.destination, self.pick_output)
+        self.scan_button = ttk.Button(form, text="分析列表", command=self.analyze)
+        self.scan_button.grid(row=0, column=3, padx=(6, 0))
+        ttk.Label(form, text="画质与轨道").grid(row=1, column=0, sticky="w", pady=7)
+        self.program_box = ttk.Combobox(form, textvariable=self.program, state="disabled")
+        self.program_box.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(10, 0))
+        ttk.Label(form, text="导出模式").grid(row=2, column=0, sticky="w", pady=7)
+        self.mode_box = ttk.Combobox(
+            form, textvariable=self.mode, values=("原样封装", "转码为 H.264 / AAC"), state="readonly"
+        )
+        self.mode_box.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(10, 0))
+
+        footer = ttk.Frame(root, padding=(24, 14, 24, 20))
+        footer.grid(row=2, column=0, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        self.bar = ttk.Progressbar(footer, maximum=100)
+        self.bar.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 9))
+        ttk.Label(footer, textvariable=self.status, wraplength=590).grid(row=1, column=0, columnspan=3, sticky="w")
+        ttk.Label(footer, textvariable=self.warning, foreground="#855300", wraplength=590).grid(
+            row=2, column=0, columnspan=3, sticky="w"
+        )
+        self.cancel_button = ttk.Button(footer, text="取消", command=self.cancel, state="disabled")
+        self.cancel_button.grid(row=3, column=1, padx=(0, 6), pady=(12, 0))
+        self.export_button = ttk.Button(footer, text="导出 MP4", command=self.export, state="disabled")
+        self.export_button.grid(row=3, column=2, pady=(12, 0))
+        self.source.trace_add("write", self.source_changed)
+        self.source_entry.bind("<Return>", lambda _: self.analyze() if self.job is None else None)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.after(80, self.poll)
+
+    def path_field(self, form, row, caption, value, command):
+        ttk.Label(form, text=caption).grid(row=row, column=0, sticky="w", pady=7)
+        entry = ttk.Entry(form, textvariable=value)
+        entry.grid(row=row, column=1, sticky="ew", padx=(10, 6))
+        button = ttk.Button(form, text="浏览…", command=command)
+        button.grid(row=row, column=2)
+        return entry, button
+
+    def pick_source(self):
+        path = filedialog.askopenfilename(
+            parent=self.root, filetypes=[("HLS 播放列表", "*.m3u8 *.m3u"), ("所有文件", "*")]
+        )
+        if path:
+            self.source.set(path)
+            self.analyze()
+
+    def pick_output(self):
+        current = Path(self.destination.get())
+        path = filedialog.asksaveasfilename(
+            parent=self.root, initialdir=str(current.parent), initialfile=current.name,
+            defaultextension=".mp4", filetypes=[("MP4 文件", "*.mp4")], confirmoverwrite=False,
+        )
+        if path:
+            self.destination.set(path)
+
+    def source_changed(self, *_):
+        if self.analysis:
+            self.analysis.close()
+            self.analysis = None
+        self.program.set("")
+        self.program_box["values"] = ()
+        self.warning.set("")
+        self.bar["value"] = 0
+        self.status.set("请选择本地 M3U8 播放列表，或输入路径后点击「分析列表」。")
+        self.refresh_controls()
+
+    def refresh_controls(self):
+        busy = self.job is not None
+        for widget in (self.source_entry, self.source_button, self.scan_button, self.output_entry, self.output_button):
+            widget["state"] = "disabled" if busy else "normal"
+        self.program_box["state"] = "readonly" if self.analysis and not busy else "disabled"
+        self.mode_box["state"] = "disabled" if busy else "readonly"
+        self.export_button["state"] = "normal" if self.analysis and not busy else "disabled"
+        self.cancel_button["state"] = "normal" if busy else "disabled"
+
+    def analyze(self):
+        path = Path(self.source.get().strip().strip('"'))
+        if not path.is_file():
+            messagebox.showerror("无法分析", "请选择存在的播放列表文件。", parent=self.root)
+            return
+        self.source_changed()
+        suggested = str(path.with_suffix(".mp4"))
+        if not self.destination.get() or self.destination.get() == self.suggested_output:
+            self.destination.set(suggested)
+            self.suggested_output = suggested
+        self.start_job("analyzed", "正在分析播放列表…", lambda job: Analysis(path, job), animated=True)
+
+    def export(self):
+        value = self.destination.get().strip().strip('"')
+        path = Path(value)
+        if not value or path.suffix.lower() != ".mp4" or not path.parent.is_dir() or path.is_dir():
+            messagebox.showerror("无法导出", "请选择一个输出目录已存在的 .mp4 文件路径。", parent=self.root)
+            return
+        overwrite = path.exists()
+        if overwrite and not messagebox.askyesno("替换文件", f"导出成功后替换已有文件？\n{path}", parent=self.root):
+            return
+        analysis = self.analysis
+        program = analysis.programs[self.program_box.current()]
+        encode = self.mode.get() == "转码为 H.264 / AAC"
+
+        def work(job):
+            analysis.export(path, program, encode, overwrite, job, lambda seconds: self.events.put(("progress", seconds)))
+            return path.resolve()
+
+        self.start_job("exported", "正在导出 MP4…", work, animated=analysis.duration is None)
+
+    def start_job(self, event, label, work, animated):
+        job = self.job = Job()
+        self.refresh_controls()
+        self.status.set(label)
+        self.bar.configure(mode="indeterminate" if animated else "determinate", value=0)
+        if animated:
+            self.bar.start(15)
+
+        def run():
+            try:
+                self.events.put((event, work(job)))
+            except Cancelled:
+                self.events.put(("cancelled", None))
+            except Exception as exc:
+                self.events.put(("failed", str(exc)))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def cancel(self):
+        self.job.cancel()
+        self.cancel_button["state"] = "disabled"
+        self.status.set("正在取消…")
+
+    def poll(self):
+        while not self.events.empty():
+            event, value = self.events.get_nowait()
+            if event == "progress":
+                if self.analysis.duration:
+                    self.bar["value"] = max(self.bar["value"], min(99, value / self.analysis.duration * 100))
+                continue
+            self.job = None
+            self.bar.stop()
+            self.bar.configure(mode="determinate", value=100 if event == "exported" else 0)
+            if event == "analyzed":
+                self.analysis = value
+                self.program_box["values"] = [program_label(program) for program in value.programs]
+                self.program_box.current(0)
+                self.warning.set("\n".join(value.warnings))
+                duration = f"，约 {value.duration:.1f} 秒" if value.duration else ""
+                self.status.set(f"分析完成，共 {len(value.programs)} 个可选节目{duration}。")
+            elif event == "exported":
+                self.status.set(f"已导出 {value}")
+            elif event == "cancelled":
+                self.status.set("操作已取消。")
+            else:
+                self.status.set("处理失败。")
+                if not self.closing:
+                    messagebox.showerror("处理失败", value, parent=self.root)
+            if self.closing:
+                self.close()
+                return
+            self.refresh_controls()
+        self.root.after(80, self.poll)
+
+    def close(self):
+        if self.job:
+            self.closing = True
+            self.cancel()
+            return
+        if self.analysis:
+            self.analysis.close()
+        self.root.destroy()
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    MergerWindow(root)
+    root.mainloop()
