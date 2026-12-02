@@ -5,8 +5,9 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from merger import Analysis, Job, MergeError, find_tools
+from merger import Analysis, Job, MergeError, find_tools, publish_output
 from transcode import TranscodeSettings
 
 
@@ -77,6 +78,34 @@ class TranscodeTest(unittest.TestCase):
             self.assertEqual((video["codec_name"], video["width"], video["height"]), ("av1", 240, 320))
             self.assertEqual(video["avg_frame_rate"], "60000/1001")
             self.assertEqual((audio["sample_rate"], audio["channel_layout"]), ("44100", "5.1"))
+
+
+class OutputTest(unittest.TestCase):
+    def test_numbered_output_skips_taken_names_even_during_publication(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            destination = root / "index-h264.MP4"
+            first = root / "index-h264-001.MP4"
+            second = root / "index-h264-002.MP4"
+            destination.write_bytes(b"original")
+            first.write_bytes(b"existing")
+            temporary = root / "temporary.mp4"
+            temporary.write_bytes(b"new export")
+
+            def claim_numbered_name(path):
+                occupied = original_exists(path)
+                if path == second:
+                    path.write_bytes(b"created by another job")
+                return occupied
+
+            original_exists = Path.exists
+            with patch.object(Path, "exists", autospec=True, side_effect=claim_numbered_name):
+                output = publish_output(temporary, destination, overwrite=False, numbered=True)
+            self.assertEqual(output.name, "index-h264-003.MP4")
+            self.assertEqual(output.read_bytes(), b"new export")
+            self.assertEqual(first.read_bytes(), b"existing")
+            self.assertEqual(second.read_bytes(), b"created by another job")
+            self.assertEqual(destination.read_bytes(), b"original")
 
 
 if __name__ == "__main__":

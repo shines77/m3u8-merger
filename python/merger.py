@@ -4,6 +4,7 @@ import json
 import math
 import os
 from collections import defaultdict
+from itertools import count
 from pathlib import Path
 import re
 import shutil
@@ -266,6 +267,30 @@ def hls_input_options(executable, playlist, job):
     return [*options, "-f", "hls", "-i", str(playlist)]
 
 
+def publish_output(temporary, destination, overwrite, numbered):
+    if overwrite:
+        os.replace(temporary, destination)
+        return destination
+
+    candidates = (
+        (destination.with_name(f"{destination.stem}-{index:03d}{destination.suffix}") for index in count(1))
+        if numbered else (destination,)
+    )
+    for candidate in candidates:
+        if numbered and (candidate.exists() or candidate.is_symlink()):
+            continue
+        try:
+            if os.name == "nt":
+                temporary.rename(candidate)
+            else:
+                os.link(temporary, candidate)
+        except FileExistsError:
+            if not numbered:
+                raise
+        else:
+            return candidate
+
+
 class Analysis:
     def __init__(self, source, job, tools=None):
         self.ffmpeg, self.ffprobe = tools if tools is not None else find_tools()
@@ -354,11 +379,11 @@ class Analysis:
             options += track_options(settings, stream, index, self.encoders, original_rate)
         return options
 
-    def export(self, destination, program, settings, overwrite, job, progress, status=lambda _: None):
-        destination = destination.resolve()
-        if destination in self.resources:
+    def export(self, destination, program, settings, overwrite, job, progress, status=lambda _: None, *, numbered=False):
+        destination = destination.absolute()
+        if not numbered and destination.resolve() in self.resources:
             raise MergeError("输出路径与播放列表引用的源文件相同。")
-        if destination.exists() and not overwrite:
+        if not (overwrite or numbered) and (destination.exists() or destination.is_symlink()):
             raise MergeError("输出文件已存在。")
         streams = [
             s for s in program["streams"] if s["codec_type"] in {"audio", "video"}
@@ -390,12 +415,7 @@ class Analysis:
                 raise MergeError("未生成有效的 MP4 文件。")
             with job.lock:
                 job.check()
-                if overwrite:
-                    os.replace(temporary, destination)
-                elif os.name == "nt":
-                    temporary.rename(destination)
-                else:
-                    os.link(temporary, destination)
+                return publish_output(temporary, destination, overwrite, numbered)
 
 
 def program_quality(program):

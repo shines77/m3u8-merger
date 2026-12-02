@@ -273,20 +273,26 @@ class MergerWindow:
         if not value or path.suffix.lower() != ".mp4" or not path.parent.is_dir() or path.is_dir():
             messagebox.showerror("无法导出", "请选择一个输出目录已存在的 .mp4 文件路径。", parent=self.root)
             return
-        overwrite = path.exists()
-        if overwrite and not messagebox.askyesno("替换文件", f"导出成功后替换已有文件？\n{path}", parent=self.root):
-            return
+        overwrite = numbered = False
+        if path.exists() or path.is_symlink():
+            choice = messagebox.askyesnocancel(
+                "输出文件已存在", f"{path}\n\n选「是」覆盖原文件，选「否」使用递增文件名。",
+                default=messagebox.CANCEL, parent=self.root,
+            )
+            if choice is None:
+                return
+            overwrite, numbered = choice, not choice
         analysis = self.analysis
         program = analysis.programs[self.program_box.current()]
         settings = self.active_settings()
 
         def work(job):
-            analysis.export(
+            return analysis.export(
                 path, program, settings, overwrite, job,
                 lambda seconds: self.events.put(("progress", seconds)),
                 lambda label: self.events.put(("status", label)),
+                numbered=numbered,
             )
-            return path.resolve()
 
         self.start_job("exported", "正在导出 MP4…", work, animated=analysis.duration is None)
 
