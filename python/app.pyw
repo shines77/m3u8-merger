@@ -58,6 +58,7 @@ class MergerWindow:
         self.status = tk.StringVar(value="请选择本地 M3U8 播放列表。")
         self.warning = tk.StringVar()
         self.suggested_output = ""
+        self.last_export = None
         app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home())
         preferences = app_data / "M3U8Merger"
         self.playlist_history = preferences / "last-playlist-directory.txt"
@@ -110,6 +111,8 @@ class MergerWindow:
         ttk.Label(footer, textvariable=self.warning, foreground="#855300", wraplength=590).grid(
             row=2, column=0, columnspan=3, sticky="w"
         )
+        self.play_button = ttk.Button(footer, text="播放 MP4", command=self.play_export, state="disabled")
+        self.play_button.grid(row=3, column=0, sticky="e", padx=(0, 6), pady=(12, 0))
         self.cancel_button = ttk.Button(footer, text="取消", command=self.cancel, state="disabled")
         self.cancel_button.grid(row=3, column=1, padx=(0, 6), pady=(12, 0))
         self.export_button = ttk.Button(footer, text="导出 MP4", command=self.export, state="disabled")
@@ -278,6 +281,8 @@ class MergerWindow:
         self.mode_box["state"] = "disabled" if busy else "readonly"
         self.refresh_export_button()
         self.cancel_button["state"] = "normal" if busy else "disabled"
+        can_play = not busy and self.last_export is not None and hasattr(os, "startfile")
+        self.play_button["state"] = "normal" if can_play else "disabled"
 
     def refresh_export_button(self):
         ready = self.analysis and self.job is None and self.entered_tools() == self.tools
@@ -332,6 +337,20 @@ class MergerWindow:
 
         self.start_job("exported", "正在导出 MP4…", work, animated=analysis.duration is None)
 
+    def play_export(self):
+        path = self.last_export
+        if path is None:
+            return
+        if not path.is_file():
+            self.last_export = None
+            self.refresh_controls()
+            messagebox.showerror("无法播放", "已导出的 MP4 文件已移动或删除。", parent=self.root)
+            return
+        try:
+            os.startfile(str(path), "open")
+        except OSError as exc:
+            messagebox.showerror("无法播放", f"Windows 无法打开此 MP4 文件。\n{exc}", parent=self.root)
+
     def start_job(self, event, label, work, animated):
         job = self.job = Job()
         self.refresh_controls()
@@ -385,6 +404,7 @@ class MergerWindow:
                 duration = f"，约 {value.duration:.1f} 秒" if value.duration else ""
                 self.status.set(f"分析完成，共 {len(value.programs)} 个可选节目{duration}。")
             elif event == "exported":
+                self.last_export = value
                 self.status.set(f"已导出 {value}")
             elif event == "tools":
                 if value != self.tools and self.analysis:
