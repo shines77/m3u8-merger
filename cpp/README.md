@@ -4,7 +4,7 @@ Windows 桌面应用，提供 x86 和 x64 两种架构，使用 C++11、静态 M
 
 ## 发行版本
 
-- 便携版提供 `dist/M3U8Merger-Portable-x86.exe` 与 `dist/M3U8Merger-Portable-x64.exe`。可根据本机 FFmpeg 和 FFprobe 的架构选择。把两个工具放到同一目录，或者在界面分别配置。
+- 便携版提供 `dist/M3U8Merger-Portable-x86.exe` 与 `dist/M3U8Merger-Portable-x64.exe`，窗口标题会标明位数。32 位 Windows 使用 x86 应用和 x86 工具。64 位 Windows 可运行两个便携版，并调用系统支持的任一位数的 FFmpeg 和 FFprobe。把两个工具放到应用同一目录，或者在界面分别配置。 [Windows 跨位数进程调用](https://learn.microsoft.com/en-us/windows/win32/winprog64/interprocess-communication)
 - 全用户安装版计划发行 `dist/M3U8Merger-Setup-x64.exe`。它使用同一个 x64 应用 EXE，附带 x64 FFmpeg 和 FFprobe。安装时通过 UAC 请求管理员权限，安装到 64 位 Program Files，并建立全用户开始菜单入口。应用以普通用户权限运行。
 
 启动时优先验证保存的工具路径。某项不可用时自动验证 EXE 旁边的同名文件，自动填写并保存可用路径。两项均可直接编辑后按 Enter 应用。配置和上次浏览目录保存在当前用户的 `%LOCALAPPDATA%\M3U8MergerCpp`。
@@ -51,6 +51,6 @@ $release = @{
 
 ## 导出
 
-选择本地 M3U8、节目和导出模式后导出。视频参数可在「设置」修改。同名文件可覆盖、递增另存或取消。成功后可用 Windows Shell 播放文件或打开所在目录。
+选择本地 M3U8、节目和导出模式后导出。视频参数可在「设置」修改。同名文件可覆盖、递增另存或取消。导出成功后可点击「播放 MP4」或输出文件栏的「打开文件夹」。操作进行中点击「关闭窗口」会先停止当前操作，再退出。
 
 支持本地 MPEG-TS、分片 MP4、初始化段、字节范围、独立音轨和本地密钥的 AES-128。具体编解码支持由外部工具决定。未结束的本地列表导出已有的完整片段。DRM、远程素材和缺片列表需要先取得完整的离线素材。

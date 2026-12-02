@@ -144,6 +144,7 @@ public:
 protected:
     BOOL OnInitDialog() override {
         CDialog::OnInitDialog();
+        SetWindowText(sizeof(void*) == 8 ? L"M3U8 转 MP4（64 位版）" : L"M3U8 转 MP4（32 位版）");
         const auto icon = MAKEINTRESOURCE(IDI_APP);
         const auto instance = AfxGetResourceHandle();
         SetIcon(static_cast<HICON>(LoadImageW(instance, icon, IMAGE_ICON,
@@ -161,6 +162,13 @@ protected:
         combo(*this, IDC_MODE).AddString(L"转码为 H.264 / AAC");
         combo(*this, IDC_MODE).AddString(L"自定义转码参数");
         combo(*this, IDC_MODE).SetCurSel(0);
+        CRect modeBounds, buttonBounds;
+        GetDlgItem(IDC_MODE)->GetWindowRect(&modeBounds);
+        auto settingsButton = GetDlgItem(IDC_SETTINGS);
+        settingsButton->GetWindowRect(&buttonBounds);
+        ScreenToClient(&modeBounds);
+        ScreenToClient(&buttonBounds);
+        settingsButton->MoveWindow(buttonBounds.left, modeBounds.top, buttonBounds.Width(), modeBounds.Height());
         SendDlgItemMessage(IDC_PROGRESS, PBM_SETRANGE32, 0, 100);
         controls();
         PostMessage(StartupMessage);
@@ -190,7 +198,7 @@ protected:
                 case IDC_SEARCH_TOOLS: search(); return TRUE;
                 case IDC_FOLDER: openExport(true); return TRUE;
                 case IDC_PLAY: openExport(false); return TRUE;
-                case IDC_STOP: requestCancel(); return TRUE;
+                case IDC_CLOSE_WINDOW: OnCancel(); return TRUE;
                 case IDC_EXPORT: exportVideo(); return TRUE;
                 }
             } catch (const Error& error) {
@@ -210,7 +218,9 @@ protected:
     void OnCancel() override {
         if (busy_) {
             closing_ = true;
-            requestCancel();
+            cancel_ = true;
+            status(L"正在停止当前操作并关闭窗口…");
+            controls();
         } else CDialog::OnCancel();
     }
     afx_msg LRESULT startup(WPARAM, LPARAM) {
@@ -314,7 +324,7 @@ private:
             GetDlgItem(id)->EnableWindow(!busy_);
         GetDlgItem(IDC_PROGRAM)->EnableWindow(!busy_ && analysis_ != nullptr);
         GetDlgItem(IDC_EXPORT)->EnableWindow(!busy_ && analysis_ && readyTools() && enteredTools() == tools_);
-        GetDlgItem(IDC_STOP)->EnableWindow(busy_ && !cancel_);
+        GetDlgItem(IDC_CLOSE_WINDOW)->EnableWindow(!closing_);
         GetDlgItem(IDC_FOLDER)->EnableWindow(!busy_ && !lastExport_.empty());
         GetDlgItem(IDC_PLAY)->EnableWindow(!busy_ && !lastExport_.empty());
     }
@@ -348,12 +358,6 @@ private:
     void postStatus(const Text& text) {
         std::unique_ptr<Text> value(new Text(text));
         if (PostMessage(StatusMessage, 0, reinterpret_cast<LPARAM>(value.get()))) value.release();
-    }
-    void requestCancel() {
-        if (!busy_) return;
-        cancel_ = true;
-        status(L"正在取消…");
-        controls();
     }
     void clearAnalysis() {
         analysis_.reset();
