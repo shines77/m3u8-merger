@@ -1,0 +1,50 @@
+#pragma once
+#include "win.h"
+#include <array>
+#include <map>
+#include <set>
+
+namespace merger {
+using Tools = std::array<Text, 2>;
+using Status = std::function<void(const Text&)>;
+using Progress = std::function<void(double)>;
+Text toolName(size_t index);
+Tools validateTools(const Tools& entered, const Tools& saved, const Cancel&, int selected = -1);
+Tools startupTools(const Tools& configured, const Text& folder, const Cancel&);
+Tools searchTools(Tools configured, const Text& folder, const Cancel&, const Status&, const Progress&);
+
+struct Stream {
+    int index = 0, width = 0, height = 0, channels = 0, sampleRate = 0;
+    long long bitRate = 0;
+    Text codec, kind, language;
+};
+struct Program {
+    int id = 0, bitrate = 0;
+    std::vector<Stream> streams;
+    bool hasVideo() const;
+};
+struct Settings {
+    Text video, audio, fps;
+    int width = 0, height = 0, videoRate = 0, audioRate = 0, sampleRate = 0, channels = 2;
+};
+enum class Collision { Exclusive, Replace, Numbered };
+
+class Analysis {
+public:
+    Analysis(const Text& source, const Tools&, const Cancel&);
+    Text exportMp4(const Text& output, size_t program, const Settings*, Collision, const Cancel&, const Status&, const Progress&);
+    std::vector<Program> programs;
+    Text warning;
+    double duration = 0;
+private:
+    Scratch scratch_;
+    Tools tools_;
+    Args ffmpegInput_, probeInput_;
+    std::set<Text> resources_;
+    bool discontinuous_ = false, measured_ = false;
+    std::map<int, long long> rates_;
+    std::set<Text> encoders_;
+    void measureRates(const Cancel&);
+    Args encode(const std::vector<Stream>&, const Settings&, const Cancel&, const Status&);
+};
+}

@@ -101,6 +101,15 @@ data/
 /python/ffmpeg.exe
 /python/ffprobe.exe
 
+# C++ build, local tools and release output
+/cpp/.build/
+/cpp/build/
+/cpp/dist/
+/cpp/.vs/
+/cpp/.deps/
+/cpp/ffmpeg.exe
+/cpp/ffprobe.exe
+
 # Nuxt.js build / generate output
 .nuxt
 dist

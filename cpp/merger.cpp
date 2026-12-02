@@ -1,0 +1,497 @@
+#include "merger.h"
+#include <shlwapi.h>
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cwctype>
+#include <iomanip>
+#include <regex>
+#include <sstream>
+
+namespace merger {
+namespace {
+bool starts(const Text& text, const Text& prefix) { return text.compare(0, prefix.size(), prefix) == 0; }
+void check(const Cancel& cancel) { if (cancel) throw Cancelled{}; }
+void append(Args& target, const Args& more) { target.insert(target.end(), more.begin(), more.end()); }
+Text pathText(Text value) {
+    value = trim(value);
+    if (value.size() >= 2 && value.front() == L'"' && value.back() == L'"') value = value.substr(1, value.size() - 2);
+    return value;
+}
+Text validateTool(size_t index, const Text& input, const Cancel& cancel) {
+    if (input.empty()) throw Error{L"请指定 " + toolName(index) + L".exe"};
+    const auto path = fullPath(pathText(input));
+    if (!isFile(path) || !samePath(filename(path), toolName(index) + L".exe"))
+        throw Error{L"请选择有效的 " + toolName(index) + L".exe 文件。"};
+    if (runProcess({path, L"-version"}, cancel).find(utf8(toolName(index)) + " version ") != 0)
+        throw Error{L"无法验证 " + path};
+    return path;
+}
+Text tryTool(size_t index, const Text& path, const Cancel& cancel) {
+    if (path.empty()) return {};
+    try { return validateTool(index, path, cancel); }
+    catch (const Error&) { return {}; }
+}
+bool complete(const Tools& tools) { return !tools[0].empty() && !tools[1].empty(); }
+
+typedef std::map<Text, Text> Values;
+const std::wregex attributePattern(L"(?:^|,)([A-Z0-9-]+)=(\"[^\"]*\"|[^,]*)");
+const std::wregex variablePattern(L"\\{\\$([A-Za-z0-9_-]+)\\}");
+Values attributes(const Text& text) {
+    Values result;
+    for (std::wsregex_iterator it(text.begin(), text.end(), attributePattern), end; it != end; ++it)
+        result[(*it)[1].str()] = pathText((*it)[2].str());
+    return result;
+}
+Text decodeUri(const Text& text) {
+    auto input = utf8(text);
+    std::string output;
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '%' && i + 2 < input.size() && isxdigit(static_cast<unsigned char>(input[i + 1]))
+            && isxdigit(static_cast<unsigned char>(input[i + 2]))) {
+            output += static_cast<char>(strtol(input.substr(i + 1, 2).c_str(), nullptr, 16));
+            i += 2;
+        } else output += input[i];
+    }
+    return wide(output);
+}
+Values queryParams(const Text& uri) {
+    Values result;
+    const auto query = uri.find(L'?');
+    if (query == Text::npos) return result;
+    std::wistringstream fields(uri.substr(query + 1, uri.find(L'#', query) - query - 1));
+    Text field;
+    while (std::getline(fields, field, L'&')) {
+        auto eq = field.find(L'=');
+        if (eq != Text::npos) result.emplace(decodeUri(field.substr(0, eq)), decodeUri(field.substr(eq + 1)));
+    }
+    return result;
+}
+Text uriFile(const Text& uri, const Text& folder) {
+    Text path = uri;
+    if (starts(lower(path), L"file://localhost/")) path = path.substr(17);
+    else if (starts(lower(path), L"file:///")) path = path.substr(8);
+    else if (starts(lower(path), L"file:/") && !starts(lower(path), L"file://")) path = path.substr(6);
+    const auto colon = path.find(L':');
+    const bool drive = colon == 1 && path.size() >= 3 && iswalpha(path[0]) && (path[2] == L'/' || path[2] == L'\\');
+    if ((colon != Text::npos && !drive) ||
+        starts(path, L"//") || starts(path, L"\\\\"))
+        throw Error{L"仅支持本地资源。 " + uri};
+    for (const auto& option : {path, path.substr(0, path.find_first_of(L"?#"))}) {
+        for (const auto& name : {decodeUri(option), option}) {
+            if (name.empty() || name.find_first_of(Text{L'\r', L'\n', L'\0'}) != Text::npos ||
+                starts(name, L"//") || starts(name, L"\\\\")) continue;
+            const auto absolute = fullPath(PathIsRelativeW(name.c_str()) ? join(folder, name) : name);
+            if (isFile(absolute)) return absolute;
+        }
+    }
+    throw Error{L"找不到播放列表引用的本地文件。 " + uri};
+}
+Text substitute(const Text& input, const Values& variables) {
+    Text result;
+    size_t first = 0;
+    for (std::wsregex_iterator it(input.begin(), input.end(), variablePattern), end; it != end; ++it) {
+        result += input.substr(first, it->position() - first);
+        auto found = variables.find((*it)[1].str());
+        if (found == variables.end()) throw Error{L"播放列表中存在未定义的变量。 " + it->str()};
+        result += found->second;
+        first = it->position() + it->length();
+    }
+    return result + input.substr(first);
+}
+Text slashPath(Text path) {
+    std::replace(path.begin(), path.end(), L'\\', L'/');
+    return path;
+}
+class Playlist {
+public:
+    Playlist(const Text& scratch, std::set<Text>& resources, const Cancel& cancel)
+        : scratch_(scratch), resources_(resources), cancel_(cancel) {}
+    Text prepare(const Text& source, const Values& inherited = {}, const Text& uri = {}) {
+        check(cancel_);
+        if (!ancestors_.insert(lower(source)).second || ancestors_.size() > 64)
+            throw Error{L"播放列表存在循环引用或嵌套过深。"};
+        resources_.insert(lower(source));
+        const auto output = join(scratch_, std::to_wstring(next_++) + L".m3u8");
+        auto data = readFile(source);
+        if (data.compare(0, 3, "\xef\xbb\xbf") == 0) data.erase(0, 3);
+        std::wistringstream input(wide(data));
+        Text line;
+        if (!std::getline(input, line) || trim(line) != L"#EXTM3U")
+            throw Error{L"缺少 #EXTM3U 播放列表头。 " + source};
+        Text result = L"#EXTM3U\n";
+        Values variables;
+        const auto query = queryParams(uri);
+        int segments = 0;
+        bool master = false, variant = false, closed = false;
+        auto resolve = [&](const Text& uriRef, bool sublist) -> Text {
+            auto path = uriFile(uriRef, parent(source));
+            if (sublist) return slashPath(prepare(path, variables, uriRef));
+            resources_.insert(lower(path));
+            return slashPath(path);
+        };
+        while (std::getline(input, line)) {
+            check(cancel_);
+            line = trim(line);
+            if (line.empty()) continue;
+            if (line.front() != L'#') {
+                result += resolve(substitute(line, variables), variant) + L'\n';
+                if (!variant) ++segments;
+                variant = false;
+                continue;
+            }
+            if (!starts(line, L"#EXT")) continue;
+            auto colon = line.find(L':');
+            const auto tag = line.substr(0, colon);
+            auto value = colon == Text::npos ? Text{} : line.substr(colon + 1);
+            if (tag == L"#EXT-X-DEFINE") {
+                auto a = attributes(value);
+                if (a.count(L"NAME") && a.count(L"VALUE")) variables[a[L"NAME"]] = substitute(a[L"VALUE"], variables);
+                else if (inherited.count(a[L"IMPORT"])) variables[a[L"IMPORT"]] = inherited.at(a[L"IMPORT"]);
+                else if (query.count(a[L"QUERYPARAM"])) variables[a[L"QUERYPARAM"]] = query.at(a[L"QUERYPARAM"]);
+                else throw Error{L"无法解析 HLS 播放列表变量。 " + source};
+                continue;
+            }
+            if (tag == L"#EXT-X-GAP" || tag == L"#EXT-X-SKIP")
+                throw Error{L"播放列表存在缺失片段或仅包含增量更新。 " + source};
+            if (tag == L"#EXT-X-PART") partial = true;
+            static const std::set<Text> ignored = {L"#EXT-X-PART", L"#EXT-X-PART-INF", L"#EXT-X-SERVER-CONTROL",
+                L"#EXT-X-PRELOAD-HINT", L"#EXT-X-RENDITION-REPORT", L"#EXT-X-CONTENT-STEERING",
+                L"#EXT-X-SESSION-DATA", L"#EXT-X-I-FRAME-STREAM-INF", L"#EXT-X-IMAGE-STREAM-INF"};
+            if (ignored.count(tag)) continue;
+            if (tag == L"#EXT-X-STREAM-INF") master = variant = true;
+            if (tag == L"#EXT-X-ENDLIST") closed = true;
+            if (tag == L"#EXT-X-DISCONTINUITY") discontinuous = true;
+            value = substitute(value, variables);
+            if (tag == L"#EXT-X-KEY" || tag == L"#EXT-X-SESSION-KEY") {
+                auto a = attributes(value);
+                const auto method = a[L"METHOD"];
+                if ((method != L"NONE" && method != L"AES-128" && method != L"SAMPLE-AES") ||
+                    (a.count(L"KEYFORMAT") && a[L"KEYFORMAT"] != L"identity"))
+                    throw Error{L"不支持此加密方式或 DRM。 " + method};
+                if (method != L"NONE" && a[L"URI"].empty()) throw Error{L"播放列表缺少本地密钥 URI。"};
+                if (tag == L"#EXT-X-SESSION-KEY") continue;
+            }
+            if (tag == L"#EXT-X-MEDIA" || tag == L"#EXT-X-MAP" || tag == L"#EXT-X-KEY") {
+                std::wsmatch attribute;
+                for (std::wsregex_iterator it(value.begin(), value.end(), attributePattern), end; it != end; ++it) {
+                    if ((*it)[1].str() == L"URI") { attribute = *it; break; }
+                }
+                if (!attribute.empty()) {
+                    auto uriValue = resolve(pathText(attribute[2].str()), tag == L"#EXT-X-MEDIA");
+                    value.replace(attribute.position(2), attribute.length(2), L"\"" + uriValue + L"\"");
+                }
+            }
+            result += tag + (colon == Text::npos ? Text{} : L":" + value) + L'\n';
+        }
+        if (variant || (!master && !segments)) throw Error{L"列表没有可导出的完整片段或变体。 " + source};
+        if (!master && !closed) {
+            result += L"#EXT-X-ENDLIST\n";
+            snapshot = true;
+        }
+        writeFile(output, utf8(result));
+        ancestors_.erase(lower(source));
+        return output;
+    }
+    bool snapshot = false, partial = false, discontinuous = false;
+private:
+    const Text& scratch_;
+    std::set<Text>& resources_;
+    const Cancel& cancel_;
+    std::set<Text> ancestors_;
+    unsigned next_ = 0;
+};
+
+Args inputOptions(const Text& tool, const Text& source, const Cancel& cancel) {
+    const auto help = runProcess({tool, L"-hide_banner", L"-loglevel", L"error", L"-h", L"demuxer=hls"}, cancel);
+    Args result = {L"-protocol_whitelist", L"file,crypto", L"-allowed_extensions", L"ALL"};
+    if (help.find("-allowed_segment_extensions") != std::string::npos)
+        append(result, {L"-allowed_segment_extensions", L"ALL"});
+    if (help.find("-extension_picky") != std::string::npos) append(result, {L"-extension_picky", L"0"});
+    append(result, {L"-f", L"hls", L"-i", source});
+    return result;
+}
+int number(const Text& text) { return static_cast<int>(wcstol(text.c_str(), nullptr, 10)); }
+void parseProbe(const std::string& raw, std::vector<Program>& programs, double& duration) {
+    std::wistringstream data(wide(raw));
+    Text line;
+    Program program;
+    Stream track;
+    bool inProgram = false, inStream = false;
+    std::map<int, Text> languages;
+    while (std::getline(data, line)) {
+        line = trim(line);
+        if (line == L"[PROGRAM]") { program = Program(); inProgram = true; continue; }
+        if (line == L"[/PROGRAM]") {
+            if (std::any_of(program.streams.begin(), program.streams.end(), [](const Stream& stream) {
+                return stream.kind == L"video" || stream.kind == L"audio";
+            })) programs.push_back(program);
+            inProgram = false;
+            continue;
+        }
+        if (line == L"[STREAM]") { track = Stream(); inStream = true; continue; }
+        if (line == L"[/STREAM]") {
+            if (inProgram) program.streams.push_back(track);
+            else if (!track.language.empty()) languages[track.index] = track.language;
+            inStream = false;
+            continue;
+        }
+        auto pos = line.find(L'=');
+        if (pos == Text::npos) continue;
+        const auto key = line.substr(0, pos), value = line.substr(pos + 1);
+        if (inStream) {
+            if (key == L"index") track.index = number(value);
+            else if (key == L"codec_type") track.kind = value;
+            else if (key == L"codec_name") track.codec = value;
+            else if (key == L"width") track.width = number(value);
+            else if (key == L"height") track.height = number(value);
+            else if (key == L"channels") track.channels = number(value);
+            else if (key == L"sample_rate") track.sampleRate = number(value);
+            else if (key == L"bit_rate") track.bitRate = _wtoi64(value.c_str());
+            else if (key == L"TAG:language") track.language = value;
+        } else if (inProgram) {
+            if (key == L"program_id") program.id = number(value);
+            if (key == L"TAG:variant_bitrate") program.bitrate = number(value);
+        } else if (key == L"duration") duration = wcstod(value.c_str(), nullptr);
+    }
+    for (auto& item : programs) for (auto& stream : item.streams)
+        if (stream.language.empty()) stream.language = languages[stream.index];
+    auto quality = [](const Program& item) -> std::pair<long long, int> {
+        long long area = 0;
+        for (const auto& stream : item.streams) area = std::max(area, 1LL * stream.width * stream.height);
+        return std::make_pair(area, item.bitrate);
+    };
+    std::stable_sort(programs.begin(), programs.end(), [&](const Program& a, const Program& b) { return quality(a) > quality(b); });
+}
+Text numberedPath(const Text& path, unsigned index) {
+    const auto name = filename(path);
+    const auto ext = name.find_last_of(L'.');
+    std::wostringstream result;
+    result << name.substr(0, ext) << L'-' << std::setw(3) << std::setfill(L'0') << index << name.substr(ext);
+    return join(parent(path), result.str());
+}
+}
+
+Text toolName(size_t index) { return index ? L"ffprobe" : L"ffmpeg"; }
+Tools validateTools(const Tools& entered, const Tools& saved, const Cancel& cancel, int selected) {
+    Tools result{};
+    int changed = selected;
+    for (size_t i = 0; i < result.size(); ++i) {
+        if (pathText(entered[i]).empty()) continue;
+        const auto path = fullPath(pathText(entered[i]));
+        if (static_cast<int>(i) != selected && samePath(path, saved[i])) {
+            if (isFile(path)) result[i] = path;
+            continue;
+        }
+        result[i] = validateTool(i, path, cancel);
+        if (changed < 0) changed = static_cast<int>(i);
+    }
+    if (changed >= 0 && !result[changed].empty() && result[1 - changed].empty()) {
+        const auto other = static_cast<size_t>(1 - changed);
+        result[other] = tryTool(other, join(parent(result[changed]), toolName(other) + L".exe"), cancel);
+    }
+    return result;
+}
+Tools startupTools(const Tools& configured, const Text& folder, const Cancel& cancel) {
+    Tools result{};
+    for (size_t i = 0; i < result.size(); ++i) {
+        result[i] = tryTool(i, configured[i], cancel);
+        if (result[i].empty()) result[i] = tryTool(i, join(folder, toolName(i) + L".exe"), cancel);
+    }
+    return result;
+}
+Tools searchTools(Tools configured, const Text& folder, const Cancel& cancel, const Status& status, const Progress& progress) {
+    if (complete(configured)) return configured;
+    Args candidates{folder};
+    auto add = [&](const Text& value) { if (!value.empty()) candidates.push_back(value); };
+    Text candidate;
+    std::wistringstream path(environment(L"PATH"));
+    while (std::getline(path, candidate, L';')) add(pathText(candidate));
+    const auto local = environment(L"LOCALAPPDATA");
+    const auto scoop = environment(L"SCOOP");
+    const auto winGet = join(local, L"Microsoft\\WinGet");
+    add(join(winGet, L"Links"));
+    for (const auto& package : directories(join(winGet, L"Packages\\*ffmpeg*")))
+        for (const auto& version : directories(join(package, L"*"))) add(version);
+    for (const auto& base : {environment(L"ProgramFiles"), environment(L"ProgramW6432"), environment(L"ProgramFiles(x86)")}) {
+        if (!base.empty()) for (const auto& location : directories(join(base, L"*ffmpeg*"))) add(location);
+    }
+    auto scoopRoot = scoop.empty() ? join(environment(L"USERPROFILE"), L"scoop") : scoop;
+    for (const auto& package : directories(join(scoopRoot, L"apps\\ffmpeg*"))) add(join(package, L"current"));
+    auto choco = environment(L"ChocolateyInstall");
+    if (choco.empty()) choco = join(environment(L"ProgramData"), L"chocolatey");
+    for (const auto& package : directories(join(choco, L"lib\\ffmpeg*")))
+        for (const auto& version : directories(join(package, L"tools\\*"))) add(version);
+    add(join(environment(L"SystemDrive") + L"\\", L"ffmpeg"));
+    std::set<Text> visited;
+    for (size_t i = 0; i < candidates.size() && !complete(configured); ++i) {
+        check(cancel);
+        const auto& location = candidates[i];
+        if (PathIsRelativeW(location.c_str()) || !visited.insert(lower(location)).second) continue;
+        status(L"正在搜索 FFmpeg / FFprobe（" + std::to_wstring(i + 1) + L"/" + std::to_wstring(candidates.size()) + L"）");
+        progress(100.0 * (i + 1) / candidates.size());
+        for (size_t tool = 0; tool < configured.size(); ++tool) {
+            if (!configured[tool].empty()) continue;
+            const auto file = toolName(tool) + L".exe";
+            configured[tool] = tryTool(tool, join(location, file), cancel);
+            if (configured[tool].empty()) configured[tool] = tryTool(tool, join(location, L"bin\\" + file), cancel);
+        }
+    }
+    return configured;
+}
+
+bool Program::hasVideo() const {
+    return std::any_of(streams.begin(), streams.end(), [](const Stream& track) { return track.kind == L"video"; });
+}
+
+Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel) : tools_(tools) {
+    Playlist playlist(scratch_.path, resources_, cancel);
+    const auto prepared = playlist.prepare(fullPath(source));
+    ffmpegInput_ = inputOptions(tools_[0], prepared, cancel);
+    probeInput_ = inputOptions(tools_[1], prepared, cancel);
+    Args command{tools_[1], L"-v", L"error"};
+    append(command, probeInput_);
+    append(command, {L"-show_entries",
+        L"program=program_id:program_tags=variant_bitrate:stream=index,codec_name,codec_type,width,height,bit_rate,sample_rate,channels:stream_tags=language:format=duration",
+        L"-of", L"default"});
+    parseProbe(runProcess(command, cancel), programs, duration);
+    if (programs.empty()) throw Error{L"播放列表中没有可导出的音轨或视频。"};
+    discontinuous_ = playlist.discontinuous;
+    if (playlist.snapshot) warning += L"播放列表尚未结束，导出当前本地快照。 ";
+    if (playlist.partial) warning += L"低延迟 HLS 仅导出完整片段。";
+}
+
+void Analysis::measureRates(const Cancel& cancel) {
+    std::map<int, long long> size;
+    std::map<int, double> time;
+    std::set<int> untimed;
+    Args command{tools_[1], L"-v", L"error"};
+    append(command, probeInput_);
+    append(command, {L"-show_packets", L"-show_entries", L"packet=stream_index,duration_time,size", L"-of", L"compact=p=0"});
+    runProcess(command, cancel, [&](const std::string& line) {
+        std::string field;
+        std::istringstream parts(line);
+        int id = -1;
+        long long bytes = 0;
+        double seconds = 0;
+        while (std::getline(parts, field, '|')) {
+            if (field.compare(0, 13, "stream_index=") == 0) id = atoi(field.c_str() + 13);
+            if (field.compare(0, 5, "size=") == 0) bytes = _atoi64(field.c_str() + 5);
+            if (field.compare(0, 14, "duration_time=") == 0) seconds = atof(field.c_str() + 14);
+        }
+        if (id < 0 || bytes <= 0) return;
+        size[id] += bytes;
+        time[id] += seconds;
+        if (seconds <= 0) untimed.insert(id);
+    });
+    for (const auto& item : size) {
+        const double seconds = untimed.count(item.first) && duration > 0 ? duration : time[item.first];
+        if (seconds > 0) rates_[item.first] = static_cast<long long>(std::round(item.second * 8.0 / seconds));
+    }
+    measured_ = true;
+}
+
+Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settings, const Cancel& cancel, const Status& status) {
+    Args options;
+    std::map<Text, int> indexes;
+    static const std::map<Text, Args> candidates = {
+        {L"av1", {L"libsvtav1", L"libaom-av1", L"librav1e"}}, {L"h264", {L"libx264", L"libopenh264", L"h264_mf"}},
+        {L"hevc", {L"libx265", L"hevc_mf"}}, {L"vp9", {L"libvpx-vp9"}}, {L"vp8", {L"libvpx"}},
+        {L"mp3", {L"libmp3lame", L"libshine"}}, {L"opus", {L"libopus", L"opus"}}, {L"vorbis", {L"libvorbis", L"vorbis"}}
+    };
+    for (const auto& stream : streams) {
+        const bool video = stream.kind == L"video";
+        if (!video && stream.kind != L"audio") continue;
+        const auto selector = Text(video ? L":v:" : L":a:") + std::to_wstring(indexes[stream.kind]++);
+        const auto& selectedCodec = video ? settings.video : settings.audio;
+        const auto codec = selectedCodec.empty() ? stream.codec : selectedCodec;
+        const auto rate = video ? settings.videoRate : settings.audioRate;
+        if (codec == stream.codec && !rate &&
+            (video ? settings.width == 0 && settings.fps.empty() : !settings.sampleRate && settings.channels == stream.channels)) continue;
+        if (encoders_.empty()) {
+            std::wistringstream list(wide(runProcess({tools_[0], L"-hide_banner", L"-loglevel", L"error", L"-encoders"}, cancel)));
+            Text row;
+            while (std::getline(list, row)) {
+                std::wistringstream fields(row);
+                Text flags, name;
+                if (fields >> flags >> name && flags.size() == 6 && (flags.front() == L'V' || flags.front() == L'A'))
+                    encoders_.insert(name);
+            }
+        }
+        const auto available = candidates.count(codec) ? candidates.at(codec) : Args{codec};
+        const auto encoder = std::find_if(available.begin(), available.end(), [&](const Text& name) { return encoders_.count(name) != 0; });
+        if (encoder == available.end()) throw Error{L"当前 FFmpeg 缺少编码器。 " + codec};
+        append(options, {L"-c" + selector, *encoder});
+        if (codec != L"alac" && codec != L"flac") {
+            long long bitrate = rate * 1000LL;
+            if (!bitrate) {
+                if (!measured_) {
+                    status(L"正在测量原始音视频码率…");
+                    measureRates(cancel);
+                }
+                bitrate = rates_.count(stream.index) ? rates_.at(stream.index) : stream.bitRate;
+                if (!bitrate) throw Error{L"无法测量原始码率，请指定目标码率。"};
+            }
+            append(options, {L"-b" + selector, std::to_wstring(bitrate)});
+        }
+        if (video) {
+            append(options, {L"-fps_mode" + selector, settings.fps.empty() ? L"passthrough" : L"cfr"});
+            if (!settings.fps.empty()) append(options, {L"-r" + selector, settings.fps});
+            if (settings.width && settings.height) {
+                auto w = std::to_wstring(settings.width), h = std::to_wstring(settings.height);
+                append(options, {L"-filter" + selector,
+                    L"scale=w='max(2,trunc(min(" + w + L"," + h + L"*dar)/2)*2)':h='max(2,trunc(min(" +
+                    h + L"," + w + L"/dar)/2)*2)',setsar=1,pad=" + w + L":" + h + L":(ow-iw)/2:(oh-ih)/2"});
+            }
+            if (*encoder == L"libx264") append(options, {L"-preset" + selector, L"fast"});
+            if (*encoder == L"libx265") append(options, {L"-x265-params" + selector, L"log-level=0"});
+            if (*encoder == L"libsvtav1") append(options, {L"-preset" + selector, L"8"});
+            if (*encoder == L"libaom-av1") append(options, {L"-cpu-used" + selector, L"6"});
+            if (codec == L"h264" || codec == L"av1" || codec == L"hevc" || codec == L"mpeg4" || codec == L"vp9")
+                append(options, {L"-pix_fmt" + selector, L"yuv420p"});
+        } else {
+            const auto sampleRate = settings.sampleRate ? settings.sampleRate : stream.sampleRate;
+            append(options, {L"-ch_layout" + selector, settings.channels == 6 ? L"5.1" : settings.channels == 1 ? L"mono" : L"stereo"});
+            if (sampleRate) append(options, {L"-ar" + selector, std::to_wstring(sampleRate)});
+        }
+    }
+    return options;
+}
+
+Text Analysis::exportMp4(const Text& output, size_t program, const Settings* settings, Collision collision,
+                         const Cancel& cancel, const Status& status, const Progress& progress) {
+    const auto destination = fullPath(output);
+    if (collision != Collision::Numbered && resources_.count(lower(destination))) throw Error{L"输出路径是输入文件。"};
+    if (collision == Collision::Exclusive && exists(destination)) throw Error{L"输出文件已存在。"};
+    std::vector<Stream> streams;
+    for (const auto& track : programs.at(program).streams)
+        if (track.kind == L"video" || track.kind == L"audio" ||
+            (track.kind == L"subtitle" && (track.codec == L"webvtt" || track.codec == L"mov_text")))
+            streams.push_back(track);
+    const auto options = settings ? encode(streams, *settings, cancel, status) : Args{};
+    status(L"正在导出 MP4…");
+    Scratch temporary(parent(destination));
+    const auto file = join(temporary.path, L"export.mp4");
+    Args command{tools_[0], L"-hide_banner", L"-loglevel", L"error", L"-nostdin", L"-progress", L"pipe:1", L"-nostats"};
+    if (!discontinuous_) command.push_back(L"-xerror");
+    append(command, ffmpegInput_);
+    for (const auto& track : streams) append(command, {L"-map", L"0:" + std::to_wstring(track.index)});
+    append(command, {L"-c", L"copy", L"-c:s", L"mov_text"});
+    append(command, options);
+    append(command, {L"-movflags", L"+faststart", file});
+    runProcess(command, cancel, [&](const std::string& line) {
+        if (duration > 0 && line.compare(0, 12, "out_time_us=") == 0)
+            progress(std::max(0.0, std::min(99.0, _atoi64(line.c_str() + 12) * 0.0001 / duration)));
+    });
+    if (!isFile(file)) throw Error{L"未生成有效 MP4。"};
+    for (unsigned index = 1; ; ++index) {
+        check(cancel);
+        const auto path = collision == Collision::Numbered ? numberedPath(destination, index) : destination;
+        if (collision == Collision::Numbered && exists(path)) continue;
+        if (MoveFileExW(file.c_str(), path.c_str(), collision == Collision::Replace ? MOVEFILE_REPLACE_EXISTING : 0)) return path;
+        const auto error = GetLastError();
+        if (collision != Collision::Numbered || (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS))
+            throw Error{L"无法保存输出文件（Windows 错误 " + std::to_wstring(error) + L"）。"};
+    }
+}
+}
