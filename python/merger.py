@@ -3,6 +3,7 @@
 import json
 import math
 import os
+from collections import defaultdict
 from pathlib import Path
 import re
 import shutil
@@ -11,6 +12,8 @@ import sys
 import tempfile
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
+
+from transcode import H264_AAC, track_options
 
 
 class MergeError(Exception):
@@ -190,7 +193,7 @@ class Job:
             if self.process is not None:
                 self.process.kill()
 
-    def run(self, command, progress=None):
+    def run(self, command, read_line=None):
         with tempfile.TemporaryFile() as errors:
             with self.lock:
                 self.check()
@@ -202,14 +205,11 @@ class Job:
             process = self.process
             try:
                 with process:
-                    if progress is None:
+                    if read_line is None:
                         output, _ = process.communicate()
                     else:
                         for line in process.stdout:
-                            if line.startswith("out_time_us="):
-                                value = line.partition("=")[2].strip()
-                                if value.lstrip("-").isdigit():
-                                    progress(int(value) / 1_000_000)
+                            read_line(line)
                         process.wait()
                         output = ""
             finally:
@@ -238,8 +238,11 @@ def find_tools():
 
 
 class Analysis:
-    def __init__(self, source, job):
-        self.ffmpeg, ffprobe = find_tools()
+    def __init__(self, source, job, tools=None):
+        self.ffmpeg, self.ffprobe = tools if tools is not None else find_tools()
+        ffprobe = self.ffprobe
+        self.source_rates = None
+        self.encoders = None
         self.temp = tempfile.TemporaryDirectory(prefix="hls-merger-")
         try:
             playlist = Playlist(self.temp.name, job)
@@ -272,12 +275,83 @@ class Analysis:
     def close(self):
         self.temp.cleanup()
 
-    def export(self, destination, program, encode, overwrite, job, progress):
+    def measure_rates(self, job):
+        sizes = defaultdict(int)
+        durations = defaultdict(float)
+        untimed = set()
+
+        def read_packet(line):
+            fields = dict(field.split("=", 1) for field in line.strip().split("|") if "=" in field)
+            if not fields.get("stream_index", "").isdigit() or not fields.get("size", "").isdigit():
+                return
+            index = int(fields["stream_index"])
+            sizes[index] += int(fields["size"])
+            duration = fields.get("duration_time", "N/A")
+            if duration == "N/A" or float(duration) <= 0:
+                untimed.add(index)
+            else:
+                durations[index] += float(duration)
+
+        job.run([
+            self.ffprobe, "-v", "error", *self.input_options, "-show_packets",
+            "-show_entries", "packet=stream_index,duration_time,size", "-of", "compact=p=0",
+        ], read_packet)
+        rates = {}
+        for index, size in sizes.items():
+            duration = (self.duration or durations[index]) if index in untimed else durations[index]
+            if duration:
+                rates[index] = round(size * 8 / duration)
+        self.source_rates = rates
+
+    def encode_options(self, settings, streams, job, status):
+        if self.encoders is None:
+            output = job.run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-encoders"])
+            self.encoders = set(re.findall(r"^\s*[VA][A-Z.]{5}\s+(\S+)", output, re.MULTILINE))
+        options = []
+        track_indexes = defaultdict(int)
+        for stream in streams:
+            kind = stream["codec_type"]
+            index = track_indexes[kind]
+            track_indexes[kind] += 1
+            if kind not in {"audio", "video"} or not settings.changes(stream):
+                continue
+            original_rate = None
+            if not (settings.video_rate if kind == "video" else settings.audio_rate):
+                codec = (settings.video_codec if kind == "video" else settings.audio_codec) or stream.get("codec_name")
+                if codec not in {"alac", "flac"}:
+                    if self.source_rates is None:
+                        status("正在测量原始音视频码率…")
+                        self.measure_rates(job)
+                    reported_rate = str(stream.get("bit_rate", "0"))
+                    original_rate = self.source_rates.get(stream["index"])
+                    if not original_rate and reported_rate.isdecimal():
+                        original_rate = int(reported_rate)
+                    if not original_rate:
+                        raise MergeError("无法测量该轨道的原始码率，请在设置中指定目标码率。")
+            options += track_options(settings, stream, index, self.encoders, original_rate)
+        return options
+
+    def export(self, destination, program, settings, overwrite, job, progress, status=lambda _: None):
         destination = destination.resolve()
         if destination in self.resources:
             raise MergeError("输出路径与播放列表引用的源文件相同。")
         if destination.exists() and not overwrite:
             raise MergeError("输出文件已存在。")
+        streams = [
+            s for s in program["streams"] if s["codec_type"] in {"audio", "video"}
+            or (s["codec_type"] == "subtitle" and s.get("codec_name") in {"webvtt", "mov_text"})
+        ]
+        if settings is True:
+            settings = H264_AAC
+        options = self.encode_options(settings, streams, job, status) if settings else []
+        status("正在导出 MP4…")
+
+        def report_progress(line):
+            if line.startswith("out_time_us="):
+                value = line.partition("=")[2].strip()
+                if value.lstrip("-").isdigit():
+                    progress(int(value) / 1_000_000)
+
         with tempfile.TemporaryDirectory(prefix=".hls-export-", dir=destination.parent) as folder:
             temporary = Path(folder) / "export.mp4"
             command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
@@ -285,15 +359,10 @@ class Analysis:
             if not self.discontinuous:
                 command.append("-xerror")
             command += ["-progress", "pipe:1", "-nostats", *self.input_options]
-            for stream in program["streams"]:
-                if stream["codec_type"] in {"video", "audio"}:
-                    command += ["-map", f'0:{stream["index"]}']
-                elif stream["codec_type"] == "subtitle" and stream.get("codec_name") in {"webvtt", "mov_text"}:
-                    command += ["-map", f'0:{stream["index"]}']
-            command += ["-c", "copy", "-c:s", "mov_text"]
-            if encode:
-                command += ["-c:v", "libx264", "-crf", "20", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"]
-            job.run([*command, "-movflags", "+faststart", str(temporary)], progress)
+            for stream in streams:
+                command += ["-map", f'0:{stream["index"]}']
+            command += ["-c", "copy", "-c:s", "mov_text", *options]
+            job.run([*command, "-movflags", "+faststart", str(temporary)], report_progress)
             if not temporary.is_file() or not temporary.stat().st_size:
                 raise MergeError("未生成有效的 MP4 文件。")
             with job.lock:

@@ -9,6 +9,13 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from merger import Analysis, Cancelled, Job
+from transcode import H264_AAC, TranscodeSettings
+from transcode_dialog import settings_dialog
+
+
+COPY_MODE = "原样封装"
+PRESET_MODE = "转码为 H.264 / AAC"
+CUSTOM_MODE = "自定义转码"
 
 
 def application_directory():
@@ -43,7 +50,8 @@ class MergerWindow:
         self.source = tk.StringVar()
         self.destination = tk.StringVar()
         self.program = tk.StringVar()
-        self.mode = tk.StringVar(value="原样封装")
+        self.mode = tk.StringVar(value=COPY_MODE)
+        self.transcode_settings = TranscodeSettings()
         self.status = tk.StringVar(value="请选择本地 M3U8 播放列表。")
         self.warning = tk.StringVar()
         self.suggested_output = ""
@@ -73,9 +81,11 @@ class MergerWindow:
         self.program_box.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(10, 0))
         ttk.Label(form, text="导出模式").grid(row=2, column=0, sticky="w", pady=7)
         self.mode_box = ttk.Combobox(
-            form, textvariable=self.mode, values=("原样封装", "转码为 H.264 / AAC"), state="readonly"
+            form, textvariable=self.mode, values=(COPY_MODE, PRESET_MODE, CUSTOM_MODE), state="readonly"
         )
-        self.mode_box.grid(row=2, column=1, columnspan=3, sticky="ew", padx=(10, 0))
+        self.mode_box.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(10, 0))
+        self.settings_button = ttk.Button(form, text="设置…", command=self.configure_transcode)
+        self.settings_button.grid(row=2, column=3, padx=(6, 0))
 
         footer = ttk.Frame(root, padding=(24, 14, 24, 20))
         footer.grid(row=2, column=0, sticky="ew")
@@ -91,6 +101,8 @@ class MergerWindow:
         self.export_button = ttk.Button(footer, text="导出 MP4", command=self.export, state="disabled")
         self.export_button.grid(row=3, column=2, pady=(12, 0))
         self.source.trace_add("write", self.source_changed)
+        self.mode.trace_add("write", self.suggest_output)
+        self.program_box.bind("<<ComboboxSelected>>", self.suggest_output)
         self.source_entry.bind("<Return>", lambda _: self.analyze() if self.job is None else None)
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.after(80, self.poll)
@@ -128,6 +140,31 @@ class MergerWindow:
         if path:
             self.destination.set(path)
 
+    def configure_transcode(self):
+        chosen = settings_dialog(self.root, self.transcode_settings)
+        if chosen is not None:
+            self.transcode_settings = chosen
+            self.mode.set(CUSTOM_MODE)
+
+    def active_settings(self):
+        return {PRESET_MODE: H264_AAC, CUSTOM_MODE: self.transcode_settings}.get(self.mode.get())
+
+    def suggest_output(self, *_):
+        source = self.source.get().strip().strip('"')
+        if not source or (self.destination.get() and self.destination.get() != self.suggested_output):
+            return
+        path = Path(source)
+        settings = self.active_settings()
+        codec = settings.video_codec if settings else None
+        if self.analysis and self.program_box.current() >= 0:
+            program = self.analysis.programs[self.program_box.current()]
+            if not any(stream["codec_type"] == "video" for stream in program["streams"]):
+                codec = None
+        suffix = f"-{codec}" if codec else ""
+        if path.name:
+            self.suggested_output = str(path.with_name(f"{path.stem}{suffix}.mp4"))
+            self.destination.set(self.suggested_output)
+
     def source_changed(self, *_):
         if self.analysis:
             self.analysis.close()
@@ -141,7 +178,10 @@ class MergerWindow:
 
     def refresh_controls(self):
         busy = self.job is not None
-        for widget in (self.source_entry, self.source_button, self.scan_button, self.output_entry, self.output_button):
+        for widget in (
+            self.source_entry, self.source_button, self.scan_button,
+            self.output_entry, self.output_button, self.settings_button,
+        ):
             widget["state"] = "disabled" if busy else "normal"
         self.program_box["state"] = "readonly" if self.analysis and not busy else "disabled"
         self.mode_box["state"] = "disabled" if busy else "readonly"
@@ -154,10 +194,7 @@ class MergerWindow:
             messagebox.showerror("无法分析", "请选择存在的播放列表文件。", parent=self.root)
             return
         self.source_changed()
-        suggested = str(path.with_suffix(".mp4"))
-        if not self.destination.get() or self.destination.get() == self.suggested_output:
-            self.destination.set(suggested)
-            self.suggested_output = suggested
+        self.suggest_output()
         self.start_job("analyzed", "正在分析播放列表…", lambda job: Analysis(path, job), animated=True)
 
     def export(self):
@@ -171,10 +208,14 @@ class MergerWindow:
             return
         analysis = self.analysis
         program = analysis.programs[self.program_box.current()]
-        encode = self.mode.get() == "转码为 H.264 / AAC"
+        settings = self.active_settings()
 
         def work(job):
-            analysis.export(path, program, encode, overwrite, job, lambda seconds: self.events.put(("progress", seconds)))
+            analysis.export(
+                path, program, settings, overwrite, job,
+                lambda seconds: self.events.put(("progress", seconds)),
+                lambda label: self.events.put(("status", label)),
+            )
             return path.resolve()
 
         self.start_job("exported", "正在导出 MP4…", work, animated=analysis.duration is None)
@@ -205,6 +246,9 @@ class MergerWindow:
     def poll(self):
         while not self.events.empty():
             event, value = self.events.get_nowait()
+            if event == "status":
+                self.status.set(value)
+                continue
             if event == "progress":
                 if self.analysis.duration:
                     self.bar["value"] = max(self.bar["value"], min(99, value / self.analysis.duration * 100))
@@ -216,6 +260,7 @@ class MergerWindow:
                 self.analysis = value
                 self.program_box["values"] = [program_label(program) for program in value.programs]
                 self.program_box.current(0)
+                self.suggest_output()
                 self.warning.set("\n".join(value.warnings))
                 duration = f"，约 {value.duration:.1f} 秒" if value.duration else ""
                 self.status.set(f"分析完成，共 {len(value.programs)} 个可选节目{duration}。")
