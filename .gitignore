@@ -89,6 +89,10 @@ out
 next-bootstrap/
 data/
 
+# Python application build files and bytecode
+/python/.build/
+/python/**/__pycache__/
+
 # Nuxt.js build / generate output
 .nuxt
 dist

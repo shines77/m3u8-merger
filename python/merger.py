@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -227,6 +228,8 @@ def find_tools():
     tools = []
     for name in ("ffmpeg", "ffprobe"):
         nearby = Path(__file__).with_name(name + (".exe" if os.name == "nt" else ""))
+        if getattr(sys, "frozen", False) and not nearby.is_file():
+            raise MergeError(f"EXE 中缺少内置的 {nearby.name}，请重新获取完整打包文件。")
         executable = str(nearby) if nearby.is_file() else shutil.which(name)
         if not executable:
             raise MergeError(f"找不到 {name}。请将 FFmpeg 的 bin 目录加入 PATH，或将两个程序放在应用目录。")

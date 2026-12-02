@@ -2,7 +2,11 @@
 
 Windows 图形工具。选择本地 HLS 播放列表，按播放列表的顺序将片段导出为一个 MP4。片段和初始化段可以放在不同的子目录中。
 
-## 启动
+## 运行 Windows EXE
+
+双击 `python/dist/M3U8Merger.exe`。这是 Windows x64 单文件版本，内含 Python、Tkinter、FFmpeg 和 FFprobe，无需安装运行环境或配置 `PATH`。第一次浏览从 EXE 所在目录打开。
+
+## 从源码启动
 
 1. 安装带 Tkinter 的 [Python](https://www.python.org/downloads/windows/)。
 2. 安装 [FFmpeg](https://ffmpeg.org/download.html)。把同一套构建的 `ffmpeg.exe` 和 `ffprobe.exe` 所在目录加入 `PATH`，或把它们放到 `app.pyw` 旁边。转码模式需要带 `libx264` 的构建。
@@ -11,6 +15,19 @@ Windows 图形工具。选择本地 HLS 播放列表，按播放列表的顺序�
 ```powershell
 python python/app.pyw
 ```
+
+## 重新打包
+
+在 Windows x64 上准备带 Tkinter 的 64 位 Python 和同一套静态 FFmpeg 构建。在仓库根目录运行以下命令。
+
+```powershell
+python -m pip install -r python/requirements-build.txt
+python python/build_windows.py
+```
+
+打包脚本检查 `app.pyw` 所在目录和当前 `PATH`。也可以用 `--ffmpeg-dir` 指定包含 `ffmpeg.exe` 和 `ffprobe.exe` 的 `bin` 目录。生成文件位于 `python/dist`。
+
+本次打包使用 Gyan FFmpeg 9.0.1 x64 full build，并内置该构建附带的许可证和说明。 [Windows 构建](https://github.com/GyanD/codexffmpeg/releases/tag/9.0.1) · [对应的 FFmpeg 源码](https://github.com/FFmpeg/FFmpeg/tree/bf1b838f2a)
 
 ## 导出
 
