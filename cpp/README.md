@@ -1,23 +1,32 @@
 # C++ 版
 
-Win32（x86）桌面应用，使用 C++11、静态 MFC 和静态 MSVC 运行库。应用通过外部进程调用 FFmpeg 和 FFprobe。
+Windows 桌面应用，提供 x86 和 x64 两种架构，使用 C++11、静态 MFC 和静态 MSVC 运行库。应用通过外部进程调用 FFmpeg 和 FFprobe。
 
 ## 发行版本
 
-- 便携版 `dist/M3U8Merger-Portable.exe` 双击运行。可把可运行的 `ffmpeg.exe` 和 `ffprobe.exe` 放到同一目录，也可分别在界面配置，或确认后搜索本机安装。
-- 全用户安装版 `dist/M3U8Merger-Setup-Win32.exe` 通过 UAC 请求管理员权限，安装到 Program Files 下并建立全用户开始菜单入口。安装包提供 Win32 FFmpeg 和 FFprobe，应用 EXE 与便携版逐字节一致。运行应用采用普通用户权限。
+- 便携版提供 `dist/M3U8Merger-Portable-x86.exe` 与 `dist/M3U8Merger-Portable-x64.exe`。可根据本机 FFmpeg 和 FFprobe 的架构选择。把两个工具放到同一目录，或者在界面分别配置。
+- 全用户安装版计划发行 `dist/M3U8Merger-Setup-x64.exe`。它使用同一个 x64 应用 EXE，附带 x64 FFmpeg 和 FFprobe。安装时通过 UAC 请求管理员权限，安装到 64 位 Program Files，并建立全用户开始菜单入口。应用以普通用户权限运行。
 
 启动时优先验证保存的工具路径。某项不可用时自动验证 EXE 旁边的同名文件，自动填写并保存可用路径。两项均可直接编辑后按 Enter 应用。配置和上次浏览目录保存在当前用户的 `%LOCALAPPDATA%\M3U8MergerCpp`。
 
 ## 构建与验证
 
-使用具有 x86 静态 MFC 的 VS 2015 或 VS 2017，以及提供对应生成器的 CMake 3.x。已在 Windows 10 上使用 CMake 3.31.10 验证两套编译器。发行版使用 VS 2017 15.9 构建。下列命令在仓库根目录执行。
+使用具有相应架构静态 MFC 的 VS 2015 或 VS 2017，以及提供对应生成器的 CMake 3.x。便携版使用 CMake 3.31.10 和 VS 2017 15.9 构建。下列命令在仓库根目录执行。
 
 ```powershell
-cmake -S cpp -B cpp/build -G "Visual Studio 15 2017" -A Win32
-cmake --build cpp/build --config Release
-$env:M3U8_TEST_FFMPEG_DIR = 'FFmpeg 的 bin 目录'
-ctest --test-dir cpp/build -C Release --output-on-failure
+cmake -S cpp -B cpp/build/x86 -G "Visual Studio 15 2017" -A Win32
+cmake -S cpp -B cpp/build/x64 -G "Visual Studio 15 2017" -A x64
+cmake --build cpp/build/x86 --config Release
+cmake --build cpp/build/x64 --config Release
+
+$env:M3U8_TEST_FFMPEG_DIR = 'x86 FFmpeg 的 bin 目录'
+ctest --test-dir cpp/build/x86 -C Release --output-on-failure
+$env:M3U8_TEST_FFMPEG_DIR = 'x64 FFmpeg 的 bin 目录'
+ctest --test-dir cpp/build/x64 -C Release --output-on-failure
+
+New-Item -ItemType Directory -Force cpp/dist | Out-Null
+Copy-Item cpp/build/x86/Release/M3U8Merger.exe cpp/dist/M3U8Merger-Portable-x86.exe
+Copy-Item cpp/build/x64/Release/M3U8Merger.exe cpp/dist/M3U8Merger-Portable-x64.exe
 ```
 
 使用 VS 2015 时，把生成器换为 `Visual Studio 14 2015`，并使用新的构建目录。
@@ -26,19 +35,19 @@ ctest --test-dir cpp/build -C Release --output-on-failure
 
 ## 构建安装包
 
-准备 Inno Setup 6.3 或更新版本、Win32 静态构建的 `ffmpeg.exe` 与 `ffprobe.exe`、该构建的许可证和对应源码地址。脚本检查应用和两个工具的 PE 架构，然后生成两种发行版。
+安装打包工具是 **Inno Setup**。原 Win32 安装包使用 6.7.4 构建。新的脚本集中在 `cpp/install/`，需要 Inno Setup 7 或更新版本，以生成原生 x64 安装程序。本轮只构建便携版。 [Inno Setup 的 64 位安装说明](https://jrsoftware.org/inno-setup/documentation/topic_64bit.htm)
+
+发行安装版时，准备 x64 静态构建的 `ffmpeg.exe` 与 `ffprobe.exe`、该构建的许可证和对应源码地址。脚本要求应用和两个工具的 PE 架构均为 x64。
 
 ```powershell
 $release = @{
-    FfmpegBin = 'FFmpeg 的 bin 目录'
+    FfmpegBin = 'x64 FFmpeg 的 bin 目录'
     FfmpegLicense = '构建附带的 LICENSE.txt'
     FfmpegSource = '此构建的对应源码和构建脚本地址'
     Iscc = 'Inno Setup 的 ISCC.exe 路径'
 }
-.\cpp\release.ps1 @release
+.\cpp\install\release.ps1 @release
 ```
-
-本次安装包使用 FFmpeg 8.1.4 Win32 GPL 静态构建。 [对应 FFmpeg 源码](https://github.com/FFmpeg/FFmpeg/tree/n8.1.4) · [Win32 构建和脚本](https://github.com/defisym/FFmpeg-Builds-Win32/releases/tag/autobuild-2026-12-02-11-15)
 
 ## 导出
 
