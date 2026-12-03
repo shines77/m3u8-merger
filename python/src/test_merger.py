@@ -2,13 +2,15 @@
 
 import json
 from pathlib import Path
+from random import Random
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from media_summary import describe_media, format_duration, format_size
-from merger import Analysis, Job, MergeError, Playlist, find_tools, preview_path, publish_output
+from merger import (Analysis, Job, MergeError, Playlist, find_tools, preview_path,
+                    publish_output, rate_windows, sample_media, sample_path)
 from transcode import TranscodeSettings
 
 
@@ -74,6 +76,37 @@ class MediaSummaryTest(unittest.TestCase):
             self.assertTrue(media_preview.read_text(encoding="utf-8").endswith("#EXT-X-ENDLIST\n"))
             stats = playlist.program_segments(prepared, 0)
             self.assertEqual((stats.count, stats.duration, stats.size), (890, 1780, 890 * 6))
+            playlist.prepare_sample(prepared, 1000, 18, 1780)
+            media_sample = Path(sample_path(prepared).read_text(encoding="utf-8").splitlines()[-1])
+            sample = media_sample.read_text(encoding="utf-8")
+            self.assertIn("#EXT-X-MEDIA-SEQUENCE:500\n", sample)
+            self.assertEqual(sample.count("#EXTINF:"), 9)
+
+    def test_bitrate_windows_cover_separate_regions(self):
+        for duration, count in [(60.01, 3), (240, 3), (480, 4), (1780, 12)]:
+            windows = list(rate_windows(duration, Random(13)))
+            self.assertEqual(len(windows), count)
+            edge = min(60, duration / 3)
+            width = (duration - 2 * edge) / (count - 2)
+            bounds = [0, *(edge + i * width for i in range(count - 1)), duration]
+            for (start, length), left, right in zip(windows, bounds, bounds[1:]):
+                self.assertGreaterEqual(start, left)
+                self.assertLessEqual(start + length, right + 1e-9)
+                self.assertTrue(15 <= length <= 20)
+
+    def test_bitrate_sample_keeps_encryption_and_range_context(self):
+        sample = sample_media(
+            '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:4\n#EXT-X-DISCONTINUITY-SEQUENCE:8\n'
+            '#EXT-X-KEY:METHOD=AES-128,URI="local.key"\n#EXT-X-MAP:URI="init.mp4"\n'
+            '#EXT-X-DISCONTINUITY\n#EXTINF:10,\n#EXT-X-BYTERANGE:120@50\nmedia.mp4\n'
+            '#EXTINF:10,\n#EXT-X-BYTERANGE:160\nmedia.mp4\n'
+            '#EXTINF:10,\n#EXT-X-BYTERANGE:200\nmedia.mp4\n#EXT-X-ENDLIST\n',
+            10, 16,
+        )
+        self.assertIn('#EXT-X-MEDIA-SEQUENCE:5\n#EXT-X-DISCONTINUITY-SEQUENCE:9\n', sample)
+        self.assertIn('#EXT-X-KEY:METHOD=AES-128,URI="local.key"\n#EXT-X-MAP:URI="init.mp4"\n', sample)
+        self.assertIn('#EXT-X-BYTERANGE:160@170\n', sample)
+        self.assertIn('#EXT-X-BYTERANGE:200@330\n', sample)
 
     def test_track_sentences_appear_on_separate_lines(self):
         audio = {"index": 0, "codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": 48000,

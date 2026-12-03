@@ -4,8 +4,10 @@
 #include <cctype>
 #include <cmath>
 #include <cwctype>
+#include <fstream>
 #include <iomanip>
 #include <locale>
+#include <random>
 #include <regex>
 #include <sstream>
 
@@ -115,6 +117,91 @@ double positiveDuration(const Text& value) {
     return std::isfinite(duration) && duration > 0 ? duration : 0;
 }
 Text previewPath(const Text& path) { return path + L".preview.m3u8"; }
+Text samplePath(const Text& path) { return path + L".sample.m3u8"; }
+
+struct RateWindow { double start, length; };
+
+std::vector<RateWindow> rateWindows(double duration) {
+    const auto count = static_cast<int>(std::min(12.0, std::max(3.0, std::ceil(duration / 120))));
+    const double edge = std::min(60.0, duration / 3);
+    const double middle = (duration - 2 * edge) / (count - 2);
+    std::mt19937 random(std::random_device{}());
+    std::vector<RateWindow> windows;
+    for (int index = 0; index < count; ++index) {
+        const double from = index == 0 ? 0 : edge + (index - 1) * middle;
+        const double to = index == 0 ? edge : (index == count - 1 ? duration : from + middle);
+        const double length = std::uniform_real_distribution<double>(15, 20)(random);
+        windows.push_back({std::uniform_real_distribution<double>(from, std::max(from, to - length))(random), length});
+    }
+    return windows;
+}
+
+Text replaceSublists(Text content, const std::set<Text>& sublists, Text (*target)(const Text&)) {
+    for (const auto& child : sublists) {
+        const auto reference = slashPath(child);
+        const auto replacement = slashPath(target(child));
+        size_t at = 0;
+        while ((at = content.find(reference, at)) != Text::npos) {
+            content.replace(at, reference.size(), replacement);
+            at += replacement.size();
+        }
+    }
+    return content;
+}
+
+// Use whole segments around the sampled position. Seeking on the original
+// packet timeline can return no packets when TS timestamps reset.
+Text sampleMedia(const Text& content, double start, double length) {
+    std::wistringstream source(content);
+    Text line, header, pending, activeTags, pendingTags, segments;
+    unsigned long long sequence = 0, discontinuities = 0, nextByte = 0;
+    unsigned pendingDiscontinuities = 0;
+    double clock = 0, segmentDuration = 0, included = 0;
+    while (std::getline(source, line)) {
+        if (line.empty() || line == L"#EXT-X-ENDLIST") continue;
+        if (line.front() != L'#') {
+            if (segments.empty() && clock + segmentDuration <= start) {
+                ++sequence;
+                discontinuities += pendingDiscontinuities;
+                activeTags += pendingTags;
+            } else {
+                if (!segments.empty() && (included >= length || included + segmentDuration > 20)) break;
+                segments += pending + line + L'\n';
+                included += segmentDuration;
+            }
+            clock += segmentDuration;
+            segmentDuration = 0;
+            pendingDiscontinuities = 0;
+            pending.clear();
+            pendingTags.clear();
+            continue;
+        }
+        const auto colon = line.find(L':');
+        const auto tag = line.substr(0, colon);
+        const auto value = colon == Text::npos ? Text{} : line.substr(colon + 1);
+        if (tag == L"#EXTM3U" || tag == L"#EXT-X-VERSION" || tag == L"#EXT-X-TARGETDURATION" ||
+            tag == L"#EXT-X-PLAYLIST-TYPE" || tag == L"#EXT-X-INDEPENDENT-SEGMENTS") {
+            header += line + L'\n';
+            continue;
+        }
+        if (tag == L"#EXT-X-MEDIA-SEQUENCE") { sequence = _wcstoui64(value.c_str(), nullptr, 10); continue; }
+        if (tag == L"#EXT-X-DISCONTINUITY-SEQUENCE") { discontinuities = _wcstoui64(value.c_str(), nullptr, 10); continue; }
+        if (tag == L"#EXTINF") segmentDuration = positiveDuration(value);
+        if (tag == L"#EXT-X-DISCONTINUITY") ++pendingDiscontinuities;
+        if (tag == L"#EXT-X-KEY" || tag == L"#EXT-X-MAP") pendingTags += line + L'\n';
+        if (tag == L"#EXT-X-BYTERANGE") {
+            const auto at = value.find(L'@');
+            const auto offset = at == Text::npos ? nextByte : _wcstoui64(value.c_str() + at + 1, nullptr, 10);
+            nextByte = offset + _wcstoui64(value.c_str(), nullptr, 10);
+            if (at == Text::npos) line += L"@" + std::to_wstring(offset);
+        }
+        pending += line + L'\n';
+    }
+    return header + L"#EXT-X-MEDIA-SEQUENCE:" + std::to_wstring(sequence) +
+        L"\n#EXT-X-DISCONTINUITY-SEQUENCE:" + std::to_wstring(discontinuities) +
+        L"\n" + activeTags + segments + L"#EXT-X-ENDLIST\n";
+}
+
 class Playlist {
 public:
     Playlist(const Text& scratch, std::set<Text>& resources, const Cancel& cancel)
@@ -233,17 +320,8 @@ public:
         }
         writeFile(output, utf8(result));
         if (master) {
-            // Prepared playlist names are unique to this scratch directory.
-            for (const auto& child : sublists) {
-                const auto reference = slashPath(child);
-                const auto replacement = slashPath(previewPath(child));
-                size_t at = 0;
-                while ((at = result.find(reference, at)) != Text::npos) {
-                    result.replace(at, reference.size(), replacement);
-                    at += replacement.size();
-                }
-            }
-            writeFile(previewPath(output), utf8(result));
+            masters_[output] = sublists;
+            writeFile(previewPath(output), utf8(replaceSublists(result, sublists, previewPath)));
         } else {
             writeFile(previewPath(output), utf8(result.substr(0, previewEnd) + L"#EXT-X-ENDLIST\n"));
         }
@@ -258,6 +336,19 @@ public:
         }
         ancestors_.erase(lower(source));
         return output;
+    }
+    void prepareSample(const Text& root, const RateWindow& window, double duration) const {
+        check(cancel_);
+        const auto content = wide(readFile(root));
+        const auto master = masters_.find(root);
+        if (master != masters_.end()) {
+            for (const auto& child : master->second) prepareSample(child, window, duration);
+            writeFile(samplePath(root), utf8(replaceSublists(content, master->second, samplePath)));
+        } else {
+            const auto available = std::max(0.0, media_.at(root).duration - window.length);
+            const auto start = window.start * available / (duration - window.length);
+            writeFile(samplePath(root), utf8(sampleMedia(content, start, window.length)));
+        }
     }
     Segments programSegments(const Text& root, int index) const {
         const auto variants = variants_.find(root);
@@ -275,6 +366,7 @@ private:
     std::set<Text> ancestors_;
     std::map<Text, Segments> media_;
     std::map<Text, std::vector<std::set<Text>>> variants_;
+    std::map<Text, std::set<Text>> masters_;
     unsigned next_ = 0;
 };
 
@@ -569,21 +661,43 @@ Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel)
         program.segments = playlist.programSegments(prepared, program.id);
         duration = std::max(duration, program.segments.duration);
     }
-    if (previewReady) {
+    if (!duration && !previewReady) duration = probeDuration;
+    std::map<int, long long> rates;
+    if (duration > 0 && duration <= 60.000001) {
         try {
-            const auto sampled = measureRates(cancel, previewInput, true);
-            for (auto& program : programs) for (auto& track : program.streams) {
-                const auto rate = sampled.find(track.index);
-                if (rate != sampled.end()) track.measuredBitRate = rate->second;
-            }
-        } catch (const Error&) { /* Show probe-reported data even if packet sampling fails. */ }
-    } else if (!duration) duration = probeDuration;
+            rates = rates_ = measureRates(cancel, probeInput_);
+            measured_ = true;
+        }
+        catch (const Error&) { /* Retain probe-reported rates if the scan fails. */ }
+    } else if (duration > 60) {
+        const auto windows = rateWindows(duration);
+        auto sampleInput = probeInput_;
+        sampleInput.back() = samplePath(prepared);
+        std::map<int, std::pair<double, size_t>> totals;
+        for (const auto& window : windows) {
+            try {
+                playlist.prepareSample(prepared, window, duration);
+                for (const auto& rate : measureRates(cancel, sampleInput, window.length)) {
+                    totals[rate.first].first += rate.second;
+                    ++totals[rate.first].second;
+                }
+            } catch (const Error&) { /* An incomplete set falls back to the probe-reported rate. */ }
+        }
+        for (const auto& total : totals)
+            if (total.second.second == windows.size())
+                rates[total.first] = static_cast<long long>(std::round(total.second.first / windows.size()));
+    }
+    for (auto& program : programs) for (auto& track : program.streams) {
+        const auto rate = rates.find(track.index);
+        if (rate != rates.end()) track.measuredBitRate = rate->second;
+    }
     discontinuous_ = playlist.discontinuous;
     if (playlist.snapshot) warning += L"播放列表尚未结束，导出当前本地快照。 ";
     if (playlist.partial) warning += L"低延迟 HLS 仅导出完整片段。";
 }
 
-std::map<int, long long> Analysis::measureRates(const Cancel& cancel, const Args& input, bool sampled) {
+std::map<int, long long> Analysis::measureRates(const Cancel& cancel, const Args& input, double limit) {
+    const bool sampled = limit > 0;
     struct PacketStats {
         long long bytes = 0;
         double duration = 0, first = 0, last = 0;
@@ -595,10 +709,24 @@ std::map<int, long long> Analysis::measureRates(const Cancel& cancel, const Args
     for (const auto& program : programs) for (const auto& track : program.streams)
         programTime[track.index] = std::max(programTime[track.index], program.segments.duration);
     Args command{tools_[1], L"-v", L"error"};
-    if (sampled) append(command, {L"-read_intervals", L"%+#2048"});
+    if (sampled) {
+        std::wostringstream interval;
+        interval.imbue(std::locale::classic());
+        interval << L"%+" << limit;
+        append(command, {L"-read_intervals", interval.str()});
+    }
     append(command, input);
     append(command, {L"-show_packets", L"-show_entries", L"packet=stream_index,duration_time,dts_time,size", L"-of", L"compact=p=0"});
-    runProcess(command, cancel, [&](const std::string& line) {
+    Scratch output;
+    const auto path = join(output.path, L"packets.txt");
+    // Avoid throttling FFprobe on the GUI process's polled stdout pipe.
+    append(command, {L"-o", path});
+    runProcess(command, cancel);
+    std::ifstream listing(path.c_str(), std::ios::binary);
+    if (!listing) throw Error{L"无法读取 FFprobe 的码率统计。"};
+    std::string line;
+    while (std::getline(listing, line)) {
+        check(cancel);
         std::string field;
         std::istringstream parts(line);
         int id = -1;
@@ -617,7 +745,7 @@ std::map<int, long long> Analysis::measureRates(const Cancel& cancel, const Args
                 hasTimestamp = end != start && std::isfinite(timestamp);
             }
         }
-        if (id < 0 || bytes <= 0) return;
+        if (id < 0 || bytes <= 0) continue;
         auto& track = stats[id];
         track.bytes += bytes;
         track.duration += std::max(0.0, seconds);
@@ -627,7 +755,7 @@ std::map<int, long long> Analysis::measureRates(const Cancel& cancel, const Args
             track.last = track.timestamps ? std::max(track.last, timestamp) : timestamp;
             ++track.timestamps;
         }
-    });
+    }
     std::map<int, long long> rates;
     for (const auto& item : stats) {
         const auto& track = item.second;
@@ -682,7 +810,7 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
             if (!bitrate) {
                 if (!measured_) {
                     status(L"正在测量原始音视频码率…");
-                    rates_ = measureRates(cancel, probeInput_, false);
+                    rates_ = measureRates(cancel, probeInput_);
                     measured_ = true;
                 }
                 bitrate = rates_.count(stream.index) ? rates_.at(stream.index) : stream.bitRate;

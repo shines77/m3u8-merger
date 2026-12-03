@@ -6,6 +6,7 @@ import os
 from collections import defaultdict
 from itertools import count
 from pathlib import Path
+import random
 import re
 import shutil
 import subprocess
@@ -62,6 +63,79 @@ def preview_path(path):
     return path.with_suffix(".preview.m3u8")
 
 
+def sample_path(path):
+    return path.with_suffix(".sample.m3u8")
+
+
+def rate_windows(duration, rng=random):
+    count = min(12, max(3, math.ceil(duration / 120)))
+    edge = min(60, duration / 3)
+    middle = (duration - 2 * edge) / (count - 2)
+    boundaries = [0, *(edge + step * middle for step in range(count - 1)), duration]
+    for left, right in zip(boundaries, boundaries[1:]):
+        length = min(right - left, rng.uniform(15, 20))
+        yield rng.uniform(left, right - length), length
+
+
+def replace_sublists(content, children, path_for):
+    for child in children:
+        content = content.replace(child.as_posix(), path_for(child).as_posix())
+    return content
+
+
+def sample_media(content, start, length):
+    header, active_tags, segments = [], [], []
+    pending, pending_tags = [], []
+    sequence = discontinuities = pending_discontinuities = next_byte = 0
+    clock = segment_duration = included = 0
+    for line in content.splitlines():
+        if not line or line == "#EXT-X-ENDLIST":
+            continue
+        if not line.startswith("#"):
+            if not segments and clock + segment_duration <= start:
+                sequence += 1
+                discontinuities += pending_discontinuities
+                active_tags.extend(pending_tags)
+            else:
+                if segments and (included >= length or included + segment_duration > 20):
+                    break
+                segments.extend((*pending, line))
+                included += segment_duration
+            clock += segment_duration
+            segment_duration = pending_discontinuities = 0
+            pending.clear()
+            pending_tags.clear()
+            continue
+        tag, _, value = line.partition(":")
+        if tag in {"#EXTM3U", "#EXT-X-VERSION", "#EXT-X-TARGETDURATION",
+                   "#EXT-X-PLAYLIST-TYPE", "#EXT-X-INDEPENDENT-SEGMENTS"}:
+            header.append(line)
+            continue
+        if tag == "#EXT-X-MEDIA-SEQUENCE":
+            sequence = positive_int(value)
+            continue
+        if tag == "#EXT-X-DISCONTINUITY-SEQUENCE":
+            discontinuities = positive_int(value)
+            continue
+        if tag == "#EXTINF":
+            segment_duration = positive_duration(value.partition(",")[0])
+        if tag == "#EXT-X-DISCONTINUITY":
+            pending_discontinuities += 1
+        if tag in {"#EXT-X-KEY", "#EXT-X-MAP"}:
+            pending_tags.append(line)
+        if tag == "#EXT-X-BYTERANGE":
+            size, explicit, offset = value.partition("@")
+            if explicit:
+                next_byte = positive_int(offset)
+            else:
+                line += f"@{next_byte}"
+            next_byte += positive_int(size)
+        pending.append(line)
+    return "\n".join((*header, f"#EXT-X-MEDIA-SEQUENCE:{sequence}",
+                     f"#EXT-X-DISCONTINUITY-SEQUENCE:{discontinuities}", *active_tags,
+                     *segments, "#EXT-X-ENDLIST", ""))
+
+
 class Playlist:
     def __init__(self, folder, job):
         self.folder = Path(folder)
@@ -70,6 +144,7 @@ class Playlist:
         self.warnings = set()
         self.cache = {}
         self.media = {}
+        self.masters = {}
         self.variants = {}
         self.next_index = 0
         self.discontinuous = False
@@ -209,9 +284,8 @@ class Playlist:
         complete = "\n".join(result) + "\n"
         output.write_text(complete, encoding="utf-8")
         if master:
-            preview = complete
-            for child in sublists:
-                preview = preview.replace(child.as_posix(), preview_path(child).as_posix())
+            self.masters[output] = sublists
+            preview = replace_sublists(complete, sublists, preview_path)
         else:
             preview = "\n".join((*result[:preview_end], "#EXT-X-ENDLIST", ""))
         preview_path(output).write_text(preview, encoding="utf-8")
@@ -226,6 +300,19 @@ class Playlist:
             self.variants[output] = selected
         self.cache[cache_key] = output
         return output
+
+    def prepare_sample(self, root, start, length, duration):
+        self.job.check()
+        content = root.read_text(encoding="utf-8")
+        if root in self.masters:
+            children = self.masters[root]
+            for child in children:
+                self.prepare_sample(child, start, length, duration)
+            sample = replace_sublists(content, children, sample_path)
+        else:
+            available = max(0, self.media[root].duration - length)
+            sample = sample_media(content, start * available / (duration - length), length)
+        sample_path(root).write_text(sample, encoding="utf-8")
 
     def program_segments(self, root, index):
         variants = self.variants.get(root, [(root,)])
@@ -399,12 +486,28 @@ class Analysis:
                 program["segments"] = playlist.program_segments(self.prepared, program["program_id"])
             self.duration = (max(p["segments"].duration for p in self.programs)
                              or (probe_duration if not preview_ready else None))
-            if preview_ready:
+            if self.duration and self.duration <= 60.000001:
                 try:
-                    self.sampled_rates = self.measure_rates(job, preview_options, sampled=True)
+                    self.source_rates = self.sampled_rates = self.measure_rates(job, self.probe_options)
                 except MergeError:
-                    # Keep probe-reported data available when packet sampling is unavailable.
+                    # Retain probe-reported rates if the scan fails.
                     pass
+            elif self.duration:
+                windows = list(rate_windows(self.duration))
+                sample_options = [*self.probe_options[:-1], sample_path(self.prepared)]
+                totals, counts = defaultdict(int), defaultdict(int)
+                for start, length in windows:
+                    try:
+                        playlist.prepare_sample(self.prepared, start, length, self.duration)
+                        for index, rate in self.measure_rates(job, sample_options, limit=length).items():
+                            totals[index] += rate
+                            counts[index] += 1
+                    except MergeError:
+                        continue
+                self.sampled_rates = {
+                    index: round(total / len(windows)) for index, total in totals.items()
+                    if counts[index] == len(windows)
+                }
         except BaseException:
             self.close()
             raise
@@ -412,7 +515,8 @@ class Analysis:
     def close(self):
         self.temp.cleanup()
 
-    def measure_rates(self, job, input_options, *, sampled=False):
+    def measure_rates(self, job, input_options, *, limit=0):
+        sampled = limit > 0
         sizes = defaultdict(int)
         durations = defaultdict(float)
         program_durations = defaultdict(float)
@@ -443,7 +547,7 @@ class Analysis:
                     first, last, count = timestamps.get(index, (timestamp, timestamp, 0))
                     timestamps[index] = min(first, timestamp), max(last, timestamp), count + 1
 
-        interval = ["-read_intervals", "%+#2048"] if sampled else []
+        interval = ["-read_intervals", f"%+{limit:.6f}"] if sampled else []
         job.run([
             self.ffprobe, "-v", "error", *interval, *input_options, "-show_packets",
             "-show_entries", "packet=stream_index,duration_time,dts_time,size", "-of", "compact=p=0",
