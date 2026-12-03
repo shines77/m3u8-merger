@@ -113,6 +113,14 @@ void writeFile(const Text& path, const std::string& contents) {
     if (!file.write(contents.data(), static_cast<std::streamsize>(contents.size())) || !file.flush())
         throw Error{L"无法写入 " + path};
 }
+void writeNewFile(const Text& path, const std::string& contents) {
+    Handle file(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) throw Error{systemError(L"无法独占创建 " + path)};
+    DWORD written = 0;
+    if (contents.size() > MAXDWORD ||
+        !WriteFile(file.value, contents.data(), static_cast<DWORD>(contents.size()), &written, nullptr) || written != contents.size())
+        throw Error{L"无法写入 " + path};
+}
 std::vector<Text> directories(const Text& pattern) {
     std::vector<Text> result;
     WIN32_FIND_DATAW item{};

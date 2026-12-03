@@ -84,6 +84,30 @@ def replace_sublists(content, children, path_for):
     return content
 
 
+def concat_manifest(prepared, job):
+    metadata = {"#EXTM3U", "#EXT-X-VERSION", "#EXT-X-TARGETDURATION", "#EXT-X-MEDIA-SEQUENCE",
+                "#EXT-X-PLAYLIST-TYPE", "#EXT-X-INDEPENDENT-SEGMENTS", "#EXT-X-ALLOW-CACHE", "#EXT-X-ENDLIST"}
+    lines = ["ffconcat version 1.0"]
+    duration = 0
+    for line in prepared.read_text(encoding="utf-8").splitlines():
+        job.check()
+        if not line:
+            continue
+        if line.startswith("#"):
+            tag, separator, value = line.partition(":")
+            if tag == "#EXTINF" and separator:
+                duration = positive_duration(value.partition(",")[0])
+            elif tag not in metadata:
+                return None
+            continue
+        if not duration or Path(line).suffix.lower() != ".ts":
+            return None
+        escaped = line.replace("'", "'\\''")
+        lines += [f"file 'file:{escaped}'", f"duration {duration:.6f}"]
+        duration = 0
+    return "\n".join((*lines, "")) if len(lines) > 1 else None
+
+
 def sample_media(content, start, length):
     header, active_tags, segments = [], [], []
     pending, pending_tags = [], []
@@ -605,8 +629,6 @@ class Analysis:
         return rates
 
     def encode_options(self, settings, streams, job, status, *, quick=False, preset=None, hardware=None):
-        if self.encoders is None:
-            self.encoders = list_encoders(self.ffmpeg, job)
         options = []
         track_indexes = defaultdict(int)
         for stream in streams:
@@ -615,6 +637,10 @@ class Analysis:
             track_indexes[kind] += 1
             if kind not in {"audio", "video"} or not settings.changes(stream):
                 continue
+            if quick and settings is H264_AAC and stream.get("codec_name") == ("h264" if kind == "video" else "aac"):
+                continue
+            if self.encoders is None:
+                self.encoders = list_encoders(self.ffmpeg, job)
             original_rate = None
             if not (settings.video_rate if kind == "video" else settings.audio_rate):
                 codec = (settings.video_codec if kind == "video" else settings.audio_codec) or stream.get("codec_name")
@@ -631,7 +657,19 @@ class Analysis:
         return options
 
     def export(self, destination, program, settings, overwrite, job, progress, status=lambda _: None,
-               *, numbered=False, inspect=False, quick=False, preset=None, hardware=None):
+               *, numbered=False, inspect=False, preset=None, hardware=None):
+        return self._write_mp4(destination, program, settings, overwrite, job, progress, status,
+                               numbered=numbered, inspect=inspect, preset=preset, hardware=hardware)
+
+    def fast_export_mp4(self, destination, program, settings, overwrite, job, progress, status=lambda _: None,
+                        *, numbered=False, inspect=False, preset=None, hardware=None):
+        manifest = concat_manifest(self.prepared, job) if len(self.programs) == 1 else None
+        return self._write_mp4(destination, program, settings, overwrite, job, progress, status,
+                               numbered=numbered, inspect=inspect, preset=preset, hardware=hardware,
+                               quick=True, concat=manifest)
+
+    def _write_mp4(self, destination, program, settings, overwrite, job, progress, status,
+                   *, numbered, inspect, preset, hardware, quick=False, concat=None):
         started = monotonic()
         destination = destination.absolute()
         if not numbered and destination.resolve() in self.resources:
@@ -644,11 +682,12 @@ class Analysis:
         ]
         if settings is True:
             settings = H264_AAC
+        if settings is H264_AAC:
+            codecs = {(s["codec_type"], s.get("codec_name")) for s in streams if s["codec_type"] in {"video", "audio"}}
+            if codecs == {("video", "h264"), ("audio", "aac")}:
+                settings = None
         options = self.encode_options(settings, streams, job, status,
                                       quick=quick, preset=preset, hardware=hardware) if settings else []
-        if self.input_options is None:
-            self.input_options = hls_input_options(self.ffmpeg, self.prepared, job)
-        status("正在快速导出 MP4…" if quick else "正在导出 MP4…")
 
         def report_progress(line):
             if line.startswith("out_time_us="):
@@ -658,17 +697,41 @@ class Analysis:
 
         with tempfile.TemporaryDirectory(prefix=".hls-export-", dir=destination.parent) as folder:
             temporary = Path(folder) / "export.mp4"
-            command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
-            # Independently encoded TS segments can reset continuity counters at a declared boundary.
-            if not self.discontinuous:
-                command.append("-xerror")
-            command += ["-progress", "pipe:1", "-nostats", *self.input_options]
-            for stream in streams:
-                command += ["-map", f'0:{stream["index"]}']
-            command += ["-c", "copy", "-c:s", "mov_text", *options]
-            job.run([*command, "-movflags", "+faststart", str(temporary)], report_progress)
-            if not temporary.is_file() or not temporary.stat().st_size:
-                raise MergeError("未生成有效的 MP4 文件。")
+
+            def render(input_options, joining=False):
+                command = [self.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+                # Independently encoded TS segments can reset continuity counters at a declared boundary.
+                if joining or not self.discontinuous:
+                    command.append("-xerror")
+                command += ["-progress", "pipe:1", "-nostats", *input_options]
+                indexes = defaultdict(int)
+                for stream in streams:
+                    kind = stream["codec_type"]
+                    selector = f"{kind[0]}:{indexes[kind]}" if joining else stream["index"]
+                    indexes[kind] += 1
+                    command += ["-map", f"0:{selector}"]
+                command += ["-c", "copy", "-c:s", "mov_text", *options]
+                job.run([*command, "-movflags", "+faststart", str(temporary)], report_progress)
+                if not temporary.is_file() or not temporary.stat().st_size:
+                    raise MergeError("未生成有效的 MP4 文件。")
+
+            joined = False
+            if concat:
+                manifest = Path(folder) / "exprt_ts_list.txt"
+                status("正在快速导出 MP4（TS concat）…")
+                try:
+                    with manifest.open("x", encoding="utf-8", newline="\n") as listing:
+                        listing.write(concat)
+                    render(["-protocol_whitelist", "file", "-f", "concat", "-safe", "0", "-i", manifest], joining=True)
+                    joined = True
+                except (MergeError, OSError):
+                    status("TS 拼接未通过，正在使用 HLS 播放列表重试…")
+            if not joined:
+                if not concat:
+                    status("正在快速导出 MP4（HLS）…" if quick else "正在导出 MP4…")
+                if self.input_options is None:
+                    self.input_options = hls_input_options(self.ffmpeg, self.prepared, job)
+                render(self.input_options)
             if inspect:
                 details = {"duration": 0, "size": temporary.stat().st_size, "streams": []}
                 try:

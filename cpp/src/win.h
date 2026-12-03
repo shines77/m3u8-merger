@@ -29,6 +29,7 @@ bool exists(const Text&);
 bool samePath(const Text&, const Text&);
 std::string readFile(const Text&);
 void writeFile(const Text&, const std::string&);
+void writeNewFile(const Text&, const std::string&);
 std::vector<Text> directories(const Text&);
 class Scratch {
 public:

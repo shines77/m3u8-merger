@@ -45,10 +45,10 @@ struct Program {
 struct Settings {
     Text video, audio, fps;
     int width = 0, height = 0, videoRate = 0, audioRate = 0, sampleRate = 0, channels = 2;
+    bool h264AacPreset = false;
 };
 enum class Collision { Exclusive, Replace, Numbered };
 struct ExportOptions {
-    bool quick = false;
     Text preset;
     HardwareEncoders hardware;
 };
@@ -58,6 +58,8 @@ public:
     Analysis(const Text& source, const Tools&, const Cancel&, const Progress& = {});
     Text exportMp4(const Text& output, size_t program, const Settings*, Collision, const Cancel&, const Status&,
                    const Progress&, MediaInfo* details = nullptr, const ExportOptions& = {});
+    Text fastExportMp4(const Text& output, size_t program, const Settings*, Collision, const Cancel&, const Status&,
+                       const Progress&, MediaInfo* details = nullptr, const ExportOptions& = {});
     std::vector<Program> programs;
     Text warning;
     double duration = 0;
@@ -71,6 +73,8 @@ private:
     std::map<int, long long> rates_;
     std::set<Text> encoders_;
     std::map<int, long long> measureRates(const Cancel&, const Args& input, double limit = 0);
-    Args encode(const std::vector<Stream>&, const Settings&, const Cancel&, const Status&, const ExportOptions&);
+    Args encode(const std::vector<Stream>&, const Settings&, const Cancel&, const Status&, const ExportOptions&, bool quick);
+    Text writeMp4(const Text&, size_t, const Settings*, Collision, const Cancel&, const Status&, const Progress&,
+                  MediaInfo*, const ExportOptions&, bool quick, const Text& concat = {});
 };
 }

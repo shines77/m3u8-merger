@@ -531,11 +531,12 @@ class MergerWindow:
         hardware = self.hardware if self.use_hardware.get() else None
 
         def work(job):
-            output, details = analysis.export(
+            export = analysis.fast_export_mp4 if quick else analysis.export
+            output, details = export(
                 path, program, settings, overwrite, job,
                 lambda seconds: self.events.put(("progress", seconds)),
                 lambda label: self.events.put(("status", label)),
-                numbered=numbered, inspect=True, quick=quick, preset=preset, hardware=hardware,
+                numbered=numbered, inspect=True, preset=preset, hardware=hardware,
             )
             return output, details, program["segments"]
 

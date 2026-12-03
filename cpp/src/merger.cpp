@@ -455,6 +455,39 @@ Text numberedPath(const Text& path, unsigned index) {
     return join(parent(path), result.str());
 }
 
+Text concatManifest(const Text& prepared, const Cancel& cancel) {
+    static const std::set<Text> metadata{L"#EXTM3U", L"#EXT-X-VERSION", L"#EXT-X-TARGETDURATION", L"#EXT-X-MEDIA-SEQUENCE",
+        L"#EXT-X-PLAYLIST-TYPE", L"#EXT-X-INDEPENDENT-SEGMENTS", L"#EXT-X-ALLOW-CACHE", L"#EXT-X-ENDLIST"};
+    std::wistringstream input(wide(readFile(prepared)));
+    std::wostringstream manifest;
+    manifest.imbue(std::locale::classic());
+    manifest << L"ffconcat version 1.0\n" << std::fixed << std::setprecision(6);
+    Text line;
+    double duration = 0;
+    bool found = false;
+    while (std::getline(input, line)) {
+        check(cancel);
+        if (line.empty()) continue;
+        if (line.front() == L'#') {
+            const auto colon = line.find(L':');
+            const auto tag = line.substr(0, colon);
+            if (tag == L"#EXTINF" && colon != Text::npos) duration = positiveDuration(line.substr(colon + 1));
+            else if (!metadata.count(tag)) return {};
+            continue;
+        }
+        if (duration <= 0 || line.size() < 4 || lower(line.substr(line.size() - 3)) != L".ts") return {};
+        manifest << L"file 'file:";
+        for (const auto ch : line) {
+            if (ch == L'\'') manifest << L"'\\''";
+            else manifest << ch;
+        }
+        manifest << L"'\nduration " << duration << L'\n';
+        duration = 0;
+        found = true;
+    }
+    return found ? manifest.str() : Text{};
+}
+
 std::set<Text> listEncoders(const Text& ffmpeg, const Cancel& cancel) {
     std::set<Text> encoders;
     std::wistringstream list(wide(runProcess({ffmpeg, L"-hide_banner", L"-loglevel", L"error", L"-encoders"}, cancel)));
@@ -834,7 +867,7 @@ std::map<int, long long> Analysis::measureRates(const Cancel& cancel, const Args
 }
 
 Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settings, const Cancel& cancel,
-                      const Status& status, const ExportOptions& strategy) {
+                      const Status& status, const ExportOptions& strategy, bool quick) {
     Args options;
     std::map<Text, int> indexes;
     static const std::map<Text, Args> candidates = {
@@ -849,6 +882,7 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
         const auto& selectedCodec = video ? settings.video : settings.audio;
         const auto codec = selectedCodec.empty() ? stream.codec : selectedCodec;
         const auto rate = video ? settings.videoRate : settings.audioRate;
+        if (quick && settings.h264AacPreset && codec == stream.codec) continue;
         if (codec == stream.codec && !rate &&
             (video ? settings.width == 0 && settings.fps.empty() : !settings.sampleRate && settings.channels == stream.channels)) continue;
         if (encoders_.empty()) encoders_ = listEncoders(tools_[0], cancel);
@@ -861,7 +895,7 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
         append(options, {L"-c" + selector, encoder});
         if (codec != L"alac" && codec != L"flac") {
             long long bitrate = rate * 1000LL;
-            if (!bitrate && strategy.quick) {
+            if (!bitrate && quick) {
                 bitrate = stream.measuredBitRate > 0 ? stream.measuredBitRate : stream.bitRate;
             } else if (!bitrate) {
                 if (!measured_) {
@@ -883,7 +917,7 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
                     L"scale=w='max(2,trunc(min(" + w + L"," + h + L"*dar)/2)*2)':h='max(2,trunc(min(" +
                     h + L"," + w + L"/dar)/2)*2)',setsar=1,pad=" + w + L":" + h + L":(ow-iw)/2:(oh-ih)/2"});
             }
-            const auto preset = strategy.preset.empty() && strategy.quick ? Text(L"veryfast") : strategy.preset;
+            const auto preset = strategy.preset.empty() && quick ? Text(L"veryfast") : strategy.preset;
             if (!preset.empty()) applyPreset(options, encoder, selector, preset);
             else if (encoder == L"libx264") append(options, {L"-preset" + selector, L"fast"});
             else if (encoder == L"libsvtav1") append(options, {L"-preset" + selector, L"8"});
@@ -904,6 +938,19 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
 Text Analysis::exportMp4(const Text& output, size_t program, const Settings* settings, Collision collision,
                          const Cancel& cancel, const Status& status, const Progress& progress, MediaInfo* details,
                          const ExportOptions& strategy) {
+    return writeMp4(output, program, settings, collision, cancel, status, progress, details, strategy, false);
+}
+
+Text Analysis::fastExportMp4(const Text& output, size_t program, const Settings* settings, Collision collision,
+                             const Cancel& cancel, const Status& status, const Progress& progress, MediaInfo* details,
+                             const ExportOptions& strategy) {
+    const auto manifest = programs.size() == 1 ? concatManifest(prepared_, cancel) : Text{};
+    return writeMp4(output, program, settings, collision, cancel, status, progress, details, strategy, true, manifest);
+}
+
+Text Analysis::writeMp4(const Text& output, size_t program, const Settings* settings, Collision collision,
+                         const Cancel& cancel, const Status& status, const Progress& progress, MediaInfo* details,
+                         const ExportOptions& strategy, bool quick, const Text& concat) {
     const auto started = std::chrono::steady_clock::now();
     const auto destination = fullPath(output);
     if (collision != Collision::Numbered && resources_.count(lower(destination))) throw Error{L"输出路径是输入文件。"};
@@ -913,25 +960,50 @@ Text Analysis::exportMp4(const Text& output, size_t program, const Settings* set
         if (track.kind == L"video" || track.kind == L"audio" ||
             (track.kind == L"subtitle" && (track.codec == L"webvtt" || track.codec == L"mov_text")))
             streams.push_back(track);
-    const auto options = settings ? encode(streams, *settings, cancel, status, strategy) : Args{};
-    if (ffmpegInput_.empty()) ffmpegInput_ = inputOptions(tools_[0], prepared_, cancel);
-    status(strategy.quick ? L"正在快速导出 MP4…" : L"正在导出 MP4…");
+    const bool compatiblePreset = settings && settings->h264AacPreset && programs.at(program).hasVideo() &&
+        std::any_of(streams.begin(), streams.end(), [](const Stream& track) { return track.kind == L"audio"; }) &&
+        std::all_of(streams.begin(), streams.end(), [](const Stream& track) {
+            return track.kind == L"video" ? track.codec == L"h264" : track.kind != L"audio" || track.codec == L"aac";
+        });
+    const auto options = settings && !compatiblePreset ? encode(streams, *settings, cancel, status, strategy, quick) : Args{};
     Scratch temporary(parent(destination));
     const auto file = join(temporary.path, L"export.mp4");
-    Args command{tools_[0], L"-hide_banner", L"-loglevel", L"error", L"-nostdin", L"-progress", L"pipe:1", L"-nostats"};
-    if (!discontinuous_) command.push_back(L"-xerror");
-    append(command, ffmpegInput_);
-    for (const auto& track : streams) append(command, {L"-map", L"0:" + std::to_wstring(track.index)});
-    append(command, {L"-c", L"copy", L"-c:s", L"mov_text"});
-    append(command, options);
-    append(command, {L"-movflags", L"+faststart", file});
     const auto segmentDuration = programs.at(program).segments.duration;
     const auto expectedDuration = segmentDuration > 0 ? segmentDuration : duration;
-    runProcess(command, cancel, [&](const std::string& line) {
-        if (expectedDuration > 0 && line.compare(0, 12, "out_time_us=") == 0)
-            progress(std::max(0.0, std::min(99.9, _atoi64(line.c_str() + 12) * 0.0001 / expectedDuration)));
-    });
-    if (!isFile(file) || !fileSize(file)) throw Error{L"未生成有效 MP4。"};
+    auto render = [&](const Args& input, bool joining) {
+        Args command{tools_[0], L"-hide_banner", L"-loglevel", L"error", L"-nostdin", L"-y", L"-progress", L"pipe:1", L"-nostats"};
+        if (joining || !discontinuous_) command.push_back(L"-xerror");
+        append(command, input);
+        std::map<Text, int> indexes;
+        for (const auto& track : streams) {
+            const auto selector = joining ? track.kind.substr(0, 1) + L":" + std::to_wstring(indexes[track.kind]++) :
+                                           std::to_wstring(track.index);
+            append(command, {L"-map", L"0:" + selector});
+        }
+        append(command, {L"-c", L"copy", L"-c:s", L"mov_text"});
+        append(command, options);
+        append(command, {L"-movflags", L"+faststart", file});
+        runProcess(command, cancel, [&](const std::string& line) {
+            if (expectedDuration > 0 && line.compare(0, 12, "out_time_us=") == 0)
+                progress(std::max(0.0, std::min(99.9, _atoi64(line.c_str() + 12) * 0.0001 / expectedDuration)));
+        });
+        if (!isFile(file) || !fileSize(file)) throw Error{L"未生成有效 MP4。"};
+    };
+    bool joined = false;
+    if (!concat.empty()) {
+        const auto list = join(temporary.path, L"exprt_ts_list.txt");
+        status(L"正在快速导出 MP4（TS concat）…");
+        try {
+            writeNewFile(list, utf8(concat));
+            render({L"-protocol_whitelist", L"file", L"-f", L"concat", L"-safe", L"0", L"-i", list}, true);
+            joined = true;
+        } catch (const Error&) { status(L"TS 拼接未通过，正在使用 HLS 播放列表重试…"); }
+    }
+    if (!joined) {
+        if (concat.empty()) status(quick ? L"正在快速导出 MP4（HLS）…" : L"正在导出 MP4…");
+        if (ffmpegInput_.empty()) ffmpegInput_ = inputOptions(tools_[0], prepared_, cancel);
+        render(ffmpegInput_, false);
+    }
     if (details) {
         *details = MediaInfo();
         details->bytes = fileSize(file);

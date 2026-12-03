@@ -65,6 +65,7 @@ int wmain(int argc, wchar_t** argv) {
         Settings preset;
         preset.video = L"h264";
         preset.audio = L"aac";
+        preset.h264AacPreset = true;
         MediaInfo videoDetails;
         second.exportMp4(videoOutput, 0, &preset, Collision::Exclusive, cancel, status, progress, &videoDetails);
         const auto info = runProcess({tools[1], L"-v", L"error", L"-show_entries",
@@ -78,11 +79,11 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", videoOutput, L"-f", L"null", L"-"}, cancel);
-        ExportOptions quick;
-        quick.quick = true;
         MediaInfo quickDetails;
         const auto quickOutput = join(output.path, L"quick.mp4");
-        second.exportMp4(quickOutput, 0, &preset, Collision::Exclusive, cancel, status, progress, &quickDetails, quick);
+        Text quickRoute;
+        const Status rememberRoute = [&](const Text& message) { quickRoute = message; };
+        second.fastExportMp4(quickOutput, 0, &preset, Collision::Exclusive, cancel, rememberRoute, progress, &quickDetails);
         const auto quickSummary = describeMedia(quickDetails.duration, quickDetails.bytes, true, quickDetails.streams,
                                                L"MP4 ", quickDetails.elapsed);
         const auto probedDuration = runProcess({tools[1], L"-v", L"error", L"-show_entries", L"format=duration",
@@ -90,7 +91,7 @@ int wmain(int argc, wchar_t** argv) {
         if (quickDetails.duration <= 0 || quickDetails.duration != std::stod(probedDuration) || quickDetails.elapsed < 0 ||
             quickDetails.bytes != readFile(quickOutput).size() || quickDetails.bytes == secondSegments.bytes ||
             quickSummary.find(L"视频格式：H.264") == Text::npos || quickSummary.find(L"音频格式：AAC") == Text::npos ||
-            quickSummary.find(L"，导出用时：") == Text::npos)
+            quickSummary.find(L"，导出用时：") == Text::npos || quickRoute.find(L"HLS") == Text::npos)
             throw Error{L"快速导出或输出文件统计不正确。"};
         runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", quickOutput, L"-f", L"null", L"-"}, cancel);
         Settings custom;
@@ -104,7 +105,7 @@ int wmain(int argc, wchar_t** argv) {
         custom.audioRate = 96;
         custom.channels = 1;
         const auto customOutput = join(output.path, L"index-mpeg4.mp4");
-        second.exportMp4(customOutput, 0, &custom, Collision::Exclusive, cancel, status, progress);
+        second.fastExportMp4(customOutput, 0, &custom, Collision::Exclusive, cancel, status, progress);
         const auto customInfo = runProcess({tools[1], L"-v", L"error", L"-show_entries",
             L"stream=codec_name,width,height,sample_rate,channels,avg_frame_rate", L"-of", L"default", customOutput}, cancel);
         const char* const customFields[] = {"codec_name=mpeg4", "codec_name=mp3", "width=240", "height=320",
@@ -116,6 +117,20 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", customOutput, L"-f", L"null", L"-"}, cancel);
+        const auto tsPlaylist = join(output.path, L"genuine-ts.m3u8");
+        runProcess({tools[0], L"-v", L"error", L"-f", L"lavfi", L"-i", L"testsrc2=size=96x64:rate=10",
+                    L"-f", L"lavfi", L"-i", L"sine=frequency=500:sample_rate=48000", L"-t", L"3",
+                    L"-c:v", L"mpeg2video", L"-g", L"10", L"-c:a", L"aac", L"-f", L"hls", L"-hls_time", L"1",
+                    L"-hls_playlist_type", L"vod", L"-hls_segment_filename", join(output.path, L"片段's-%02d.ts"), tsPlaylist}, cancel);
+        Analysis ts(tsPlaylist, tools, cancel);
+        const auto tsOutput = join(output.path, L"concat.mp4");
+        MediaInfo tsDetails;
+        ts.fastExportMp4(tsOutput, 0, &preset, Collision::Exclusive, cancel, rememberRoute, progress, &tsDetails);
+        if (quickRoute.find(L"TS concat") == Text::npos || tsDetails.duration < 2.9 || tsDetails.duration > 3.2 ||
+            tsDetails.streams.size() != 2 || tsDetails.streams[0].codec != L"h264" ||
+            tsDetails.streams[1].codec != L"aac" || tsDetails.streams[1].channels != 1)
+            throw Error{L"快速导出未正确使用 concat 单独转码视频并保留单声道 AAC。 " + quickRoute};
+        runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", tsOutput, L"-f", L"null", L"-"}, cancel);
         std::cout << (sizeof(void*) == 8 ? "x64" : "x86")
                   << ": AAC remux, numbered output, preset/custom transcode and decode verified.\n"
                   << info << '\n' << customInfo << '\n';

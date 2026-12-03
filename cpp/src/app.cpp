@@ -701,18 +701,22 @@ private:
         }
         const int mode = combo(*this, IDC_MODE).GetCurSel();
         Settings settings = mode == 2 ? custom_ : Settings();
-        if (mode == 1) { settings.video = L"h264"; settings.audio = L"aac"; }
+        if (mode == 1) {
+            settings.video = L"h264";
+            settings.audio = L"aac";
+            settings.h264AacPreset = true;
+        }
         ExportOptions strategy;
-        strategy.quick = quick;
         const auto preset = combo(*this, IDC_ENCODER_PRESET).GetCurSel();
         if (preset > 0) strategy.preset = encoderPresets()[preset - 1];
         if (IsDlgButtonChecked(IDC_HARDWARE) == BST_CHECKED) strategy.hardware = hardware_;
         auto analysis = analysis_.get();
         const auto duration = analysis->programs[index].segments.duration;
         begin(Task::Export, quick ? L"正在快速导出 MP4…" : L"正在导出 MP4…", duration <= 0 && analysis->duration <= 0,
-            [this, analysis, index, mode, settings, collision, output, strategy](Result& result, const Cancel& cancel) {
+            [this, analysis, index, mode, settings, collision, output, strategy, quick](Result& result, const Cancel& cancel) {
                 result.segments = analysis->programs[index].segments;
-                result.output = analysis->exportMp4(output, index, mode ? &settings : nullptr, collision, cancel,
+                const auto exportMp4 = quick ? &Analysis::fastExportMp4 : &Analysis::exportMp4;
+                result.output = (analysis->*exportMp4)(output, index, mode ? &settings : nullptr, collision, cancel,
                     [this](const Text& text) { postStatus(text); },
                     [this](double value) { PostMessage(ProgressMessage, static_cast<WPARAM>(value * 10 + 0.5)); }, &result.media, strategy);
             });

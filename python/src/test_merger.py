@@ -41,7 +41,10 @@ class DiscontinuityTest(unittest.TestCase):
                 program = analysis.programs[0]
                 self.assertEqual(program["segments"].describe(), "2 个 ts 文件")
                 self.assertEqual(program["segments"].size, sum((root / name).stat().st_size for name in ("first.ts", "second.ts")))
-                exported, details = analysis.export(output, program, False, False, Job(), lambda _: None, inspect=True)
+                statuses = []
+                exported, details = analysis.fast_export_mp4(output, program, False, False, Job(), lambda _: None,
+                                                             statuses.append, inspect=True)
+                self.assertIn("（HLS）", statuses[-1])
                 self.assertEqual(details["size"], exported.stat().st_size)
                 self.assertNotEqual(details["size"], program["segments"].size)
                 self.assertAlmostEqual(details["duration"], 4.0, places=1)
@@ -167,7 +170,7 @@ class TranscodeTest(unittest.TestCase):
         analysis.sampled_rates = {0: 1_200_000}
         analysis.source_rates = None
         streams = [{"codec_type": "video", "codec_name": "av1", "index": 0},
-                   {"codec_type": "audio", "codec_name": "aac", "channels": 2, "index": 1}]
+                   {"codec_type": "audio", "codec_name": "aac", "channels": 1, "index": 1}]
         with patch.object(analysis, "measure_rates", side_effect=AssertionError("unexpected full scan")):
             options = analysis.encode_options(H264_AAC, streams, Job(), lambda _: None, quick=True)
             self.assertEqual(options, ["-c:v:0", "libx264", "-b:v:0", "1200000", "-fps_mode:v:0", "passthrough",
@@ -177,6 +180,55 @@ class TranscodeTest(unittest.TestCase):
             self.assertIn("h264_nvenc", options)
             self.assertIn("p2", options)
             self.assertIn("nv12", options)
+        analysis.encoders = {"aac"}
+        analysis.sampled_rates[1] = 96000
+        streams[0]["codec_name"] = "h264"
+        streams[1]["codec_name"] = "mp2"
+        options = analysis.encode_options(H264_AAC, streams, Job(), lambda _: None, quick=True)
+        self.assertIn("-c:a:0", options)
+        self.assertNotIn("-c:v:0", options)
+
+    def test_concat_preset_copies_already_compatible_streams(self):
+        try:
+            ffmpeg, ffprobe = find_tools()
+        except MergeError as exc:
+            self.skipTest(str(exc))
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "source.m3u8"
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x64:rate=10",
+                            "-f", "lavfi", "-i", "sine=sample_rate=48000", "-t", "3", "-c:v", "libx264", "-g", "10",
+                            "-c:a", "aac", "-f", "hls", "-hls_time", "1", "-hls_playlist_type", "vod",
+                            "-hls_segment_filename", str(root / "片段's-%02d.ts"), str(source)], check=True)
+            analysis = Analysis(source, Job(), (ffmpeg, ffprobe))
+            try:
+                statuses = []
+                output = root / "result.mp4"
+                with patch.object(analysis, "encode_options", side_effect=AssertionError("unexpected transcode")):
+                    _, details = analysis.fast_export_mp4(output, analysis.programs[0], H264_AAC, False,
+                                                          Job(), lambda _: None, statuses.append, inspect=True)
+                self.assertIn("（TS concat）", statuses[-1])
+                self.assertAlmostEqual(details["duration"], 3.0, delta=0.2)
+                self.assertEqual([stream["codec_name"] for stream in details["streams"]], ["h264", "aac"])
+                self.assertEqual(details["streams"][1]["channels"], 1)
+                subprocess.run([ffmpeg, "-v", "error", "-xerror", "-i", str(output), "-f", "null", "-"], check=True)
+
+                job = Job()
+                run = job.run
+
+                def fail_concat(command, read_line=None):
+                    if "concat" in command:
+                        Path(command[-1]).write_bytes(b"partial output")
+                        raise MergeError("concat failed")
+                    return run(command, read_line)
+
+                with patch.object(job, "run", side_effect=fail_concat):
+                    recovered, _ = analysis.fast_export_mp4(root / "recovered.mp4", analysis.programs[0], None, False,
+                                                            job, lambda _: None, statuses.append, inspect=True)
+                self.assertIn("HLS", statuses[-1])
+                subprocess.run([ffmpeg, "-v", "error", "-xerror", "-i", str(recovered), "-f", "null", "-"], check=True)
+            finally:
+                analysis.close()
 
     def test_listed_hardware_requires_a_working_encode(self):
         job = Job()
