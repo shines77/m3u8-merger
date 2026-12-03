@@ -114,6 +114,7 @@ double positiveDuration(const Text& value) {
     const auto duration = wcstod(value.c_str(), nullptr);
     return std::isfinite(duration) && duration > 0 ? duration : 0;
 }
+Text previewPath(const Text& path) { return path + L".preview.m3u8"; }
 class Playlist {
 public:
     Playlist(const Text& scratch, std::set<Text>& resources, const Cancel& cancel)
@@ -131,6 +132,8 @@ public:
         if (!std::getline(input, line) || trim(line) != L"#EXTM3U")
             throw Error{L"缺少 #EXTM3U 播放列表头。 " + source};
         Text result = L"#EXTM3U\n";
+        size_t previewEnd = result.size();
+        std::set<Text> sublists;
         Values variables;
         const auto query = queryParams(uri);
         Segments media;
@@ -142,7 +145,11 @@ public:
         bool master = false, variant = false, closed = false;
         auto resolve = [&](const Text& uriRef, bool sublist) -> Text {
             auto path = uriFile(uriRef, parent(source));
-            if (sublist) return prepare(path, variables, uriRef);
+            if (sublist) {
+                const auto prepared = prepare(path, variables, uriRef);
+                sublists.insert(prepared);
+                return prepared;
+            }
             resources_.insert(lower(path));
             return path;
         };
@@ -161,6 +168,7 @@ public:
                         lower(path.substr(path.size() - 3)) == L".ts") ++media.tsCount;
                     media.bytes += byteRange ? byteRange : fileSize(path);
                     media.duration += segmentDuration;
+                    if (media.count <= 3) previewEnd = result.size();
                     segmentDuration = 0;
                     byteRange = 0;
                 }
@@ -224,6 +232,21 @@ public:
             snapshot = true;
         }
         writeFile(output, utf8(result));
+        if (master) {
+            // Prepared playlist names are unique to this scratch directory.
+            for (const auto& child : sublists) {
+                const auto reference = slashPath(child);
+                const auto replacement = slashPath(previewPath(child));
+                size_t at = 0;
+                while ((at = result.find(reference, at)) != Text::npos) {
+                    result.replace(at, reference.size(), replacement);
+                    at += replacement.size();
+                }
+            }
+            writeFile(previewPath(output), utf8(result));
+        } else {
+            writeFile(previewPath(output), utf8(result.substr(0, previewEnd) + L"#EXT-X-ENDLIST\n"));
+        }
         media_[output] = media;
         for (auto& item : variants) {
             std::set<Text> paths{item.first};
@@ -516,59 +539,111 @@ Text describeMedia(double duration, unsigned long long bytes, bool knownSize, co
 Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel) : tools_(tools) {
     Playlist playlist(scratch_.path, resources_, cancel);
     const auto prepared = playlist.prepare(fullPath(source));
-    ffmpegInput_ = inputOptions(tools_[0], prepared, cancel);
+    prepared_ = prepared;
     probeInput_ = inputOptions(tools_[1], prepared, cancel);
-    Args command{tools_[1], L"-v", L"error"};
-    append(command, probeInput_);
-    append(command, {L"-show_entries",
-        L"program=program_id:program_tags=variant_bitrate:" + streamFields + L":stream_tags=language:format=duration",
-        L"-of", L"default"});
-    parseProbe(runProcess(command, cancel), programs, duration);
-    if (programs.empty()) throw Error{L"播放列表中没有可导出的音轨或视频。"};
-    for (auto& program : programs) program.segments = playlist.programSegments(prepared, program.id);
-    try { measureRates(cancel); }
-    catch (const Error&) { /* Show probe-reported data even if packet measurement fails. */ }
-    for (auto& program : programs) for (auto& track : program.streams) {
-        const auto rate = rates_.find(track.index);
-        if (rate != rates_.end()) track.measuredBitRate = rate->second;
+    auto previewInput = probeInput_;
+    previewInput.back() = previewPath(prepared);
+    double probeDuration = 0;
+    auto probePrograms = [&](const Args& input) {
+        Args command{tools_[1], L"-v", L"error"};
+        append(command, input);
+        append(command, {L"-show_entries",
+            L"program=program_id:program_tags=variant_bitrate:" + streamFields + L":stream_tags=language:format=duration",
+            L"-of", L"default"});
+        parseProbe(runProcess(command, cancel), programs, probeDuration);
+    };
+    try { probePrograms(previewInput); }
+    catch (const Error&) { /* Retry uncommon inputs whose opening segments are insufficient. */ }
+    bool previewReady = !programs.empty();
+    for (const auto& program : programs) for (const auto& track : program.streams) {
+        if ((track.kind == L"video" && (track.codec.empty() || !track.width || !track.height)) ||
+            (track.kind == L"audio" && (track.codec.empty() || !track.sampleRate || !track.channels)))
+            previewReady = false;
     }
+    if (!previewReady) {
+        programs.clear();
+        probePrograms(probeInput_);
+    }
+    if (programs.empty()) throw Error{L"播放列表中没有可导出的音轨或视频。"};
+    for (auto& program : programs) {
+        program.segments = playlist.programSegments(prepared, program.id);
+        duration = std::max(duration, program.segments.duration);
+    }
+    if (previewReady) {
+        try {
+            const auto sampled = measureRates(cancel, previewInput, true);
+            for (auto& program : programs) for (auto& track : program.streams) {
+                const auto rate = sampled.find(track.index);
+                if (rate != sampled.end()) track.measuredBitRate = rate->second;
+            }
+        } catch (const Error&) { /* Show probe-reported data even if packet sampling fails. */ }
+    } else if (!duration) duration = probeDuration;
     discontinuous_ = playlist.discontinuous;
     if (playlist.snapshot) warning += L"播放列表尚未结束，导出当前本地快照。 ";
     if (playlist.partial) warning += L"低延迟 HLS 仅导出完整片段。";
 }
 
-void Analysis::measureRates(const Cancel& cancel) {
-    std::map<int, long long> size;
-    std::map<int, double> time;
+std::map<int, long long> Analysis::measureRates(const Cancel& cancel, const Args& input, bool sampled) {
+    struct PacketStats {
+        long long bytes = 0;
+        double duration = 0, first = 0, last = 0;
+        size_t timestamps = 0;
+        bool untimed = false;
+    };
+    std::map<int, PacketStats> stats;
     std::map<int, double> programTime;
     for (const auto& program : programs) for (const auto& track : program.streams)
         programTime[track.index] = std::max(programTime[track.index], program.segments.duration);
-    std::set<int> untimed;
     Args command{tools_[1], L"-v", L"error"};
-    append(command, probeInput_);
-    append(command, {L"-show_packets", L"-show_entries", L"packet=stream_index,duration_time,size", L"-of", L"compact=p=0"});
+    if (sampled) append(command, {L"-read_intervals", L"%+#2048"});
+    append(command, input);
+    append(command, {L"-show_packets", L"-show_entries", L"packet=stream_index,duration_time,dts_time,size", L"-of", L"compact=p=0"});
     runProcess(command, cancel, [&](const std::string& line) {
         std::string field;
         std::istringstream parts(line);
         int id = -1;
         long long bytes = 0;
         double seconds = 0;
+        double timestamp = 0;
+        bool hasTimestamp = false;
         while (std::getline(parts, field, '|')) {
             if (field.compare(0, 13, "stream_index=") == 0) id = atoi(field.c_str() + 13);
             if (field.compare(0, 5, "size=") == 0) bytes = _atoi64(field.c_str() + 5);
             if (field.compare(0, 14, "duration_time=") == 0) seconds = atof(field.c_str() + 14);
+            if (sampled && field.compare(0, 9, "dts_time=") == 0) {
+                const auto start = field.c_str() + 9;
+                char* end = nullptr;
+                timestamp = strtod(start, &end);
+                hasTimestamp = end != start && std::isfinite(timestamp);
+            }
         }
         if (id < 0 || bytes <= 0) return;
-        size[id] += bytes;
-        time[id] += seconds;
-        if (seconds <= 0) untimed.insert(id);
+        auto& track = stats[id];
+        track.bytes += bytes;
+        track.duration += std::max(0.0, seconds);
+        track.untimed = track.untimed || seconds <= 0;
+        if (hasTimestamp) {
+            track.first = track.timestamps ? std::min(track.first, timestamp) : timestamp;
+            track.last = track.timestamps ? std::max(track.last, timestamp) : timestamp;
+            ++track.timestamps;
+        }
     });
-    for (const auto& item : size) {
-        const auto fallback = programTime[item.first] > 0 ? programTime[item.first] : duration;
-        const double seconds = untimed.count(item.first) && fallback > 0 ? fallback : time[item.first];
-        if (seconds > 0) rates_[item.first] = static_cast<long long>(std::round(item.second * 8.0 / seconds));
+    std::map<int, long long> rates;
+    for (const auto& item : stats) {
+        const auto& track = item.second;
+        double seconds = track.duration;
+        if (track.untimed) {
+            if (sampled) {
+                seconds = track.timestamps > 1 ?
+                    (track.last - track.first) * track.timestamps / (track.timestamps - 1) : 0;
+            } else {
+                const auto fallback = programTime[item.first] > 0 ? programTime[item.first] : duration;
+                if (fallback > 0) seconds = fallback;
+            }
+        }
+        if (seconds > 0) rates[item.first] = static_cast<long long>(std::round(track.bytes * 8.0 / seconds));
     }
-    measured_ = true;
+    return rates;
 }
 
 Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settings, const Cancel& cancel, const Status& status) {
@@ -607,7 +682,8 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
             if (!bitrate) {
                 if (!measured_) {
                     status(L"正在测量原始音视频码率…");
-                    measureRates(cancel);
+                    rates_ = measureRates(cancel, probeInput_, false);
+                    measured_ = true;
                 }
                 bitrate = rates_.count(stream.index) ? rates_.at(stream.index) : stream.bitRate;
                 if (!bitrate) throw Error{L"无法测量原始码率，请指定目标码率。"};
@@ -649,6 +725,7 @@ Text Analysis::exportMp4(const Text& output, size_t program, const Settings* set
             (track.kind == L"subtitle" && (track.codec == L"webvtt" || track.codec == L"mov_text")))
             streams.push_back(track);
     const auto options = settings ? encode(streams, *settings, cancel, status) : Args{};
+    if (ffmpegInput_.empty()) ffmpegInput_ = inputOptions(tools_[0], prepared_, cancel);
     status(L"正在导出 MP4…");
     Scratch temporary(parent(destination));
     const auto file = join(temporary.path, L"export.mp4");

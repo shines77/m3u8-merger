@@ -1,6 +1,7 @@
 """Prepare local HLS playlists and export the chosen program with FFmpeg."""
 
 import json
+import math
 import os
 from collections import defaultdict
 from itertools import count
@@ -57,6 +58,10 @@ def local_path(uri, parent):
     raise MergeError(f"{parent.name} 中引用的本地文件不存在：{uri}")
 
 
+def preview_path(path):
+    return path.with_suffix(".preview.m3u8")
+
+
 class Playlist:
     def __init__(self, folder, job):
         self.folder = Path(folder)
@@ -88,6 +93,8 @@ class Playlist:
         self.next_index += 1
         variables = {}
         result = ["#EXTM3U"]
+        preview_end = len(result)
+        sublists = set()
         next_variant = False
         master = False
         media = Segments()
@@ -102,7 +109,9 @@ class Playlist:
             if "\n" in str(path) or "\r" in str(path):
                 raise MergeError("播放列表引用的路径不能包含换行符。")
             if playlist:
-                return self.prepare(path, variables, urlsplit(uri).query, (*ancestors, source)).as_posix()
+                prepared = self.prepare(path, variables, urlsplit(uri).query, (*ancestors, source))
+                sublists.add(prepared)
+                return prepared.as_posix()
             self.resources.add(path)
             return path.as_posix()
 
@@ -128,6 +137,8 @@ class Playlist:
                     media.ts_count += path.suffix.lower() == ".ts" and not byte_range
                     media.size += byte_range or path.stat().st_size
                     media.duration += segment_duration
+                    if media.count <= 3:
+                        preview_end = len(result)
                     segment_duration = byte_range = 0
                 next_variant = False
                 continue
@@ -195,7 +206,15 @@ class Playlist:
         if not master and not closed:
             result.append("#EXT-X-ENDLIST")
             self.warnings.add("播放列表尚未结束，导出当前本地快照中的完整片段。")
-        output.write_text("\n".join(result) + "\n", encoding="utf-8")
+        complete = "\n".join(result) + "\n"
+        output.write_text(complete, encoding="utf-8")
+        if master:
+            preview = complete
+            for child in sublists:
+                preview = preview.replace(child.as_posix(), preview_path(child).as_posix())
+        else:
+            preview = "\n".join((*result[:preview_end], "#EXT-X-ENDLIST", ""))
+        preview_path(output).write_text(preview, encoding="utf-8")
         self.media[output] = media
         if variants:
             selected = []
@@ -338,33 +357,54 @@ class Analysis:
     def __init__(self, source, job, tools=None):
         self.ffmpeg, self.ffprobe = tools if tools is not None else find_tools()
         self.source_rates = None
+        self.sampled_rates = {}
+        self.input_options = None
         self.encoders = None
         self.temp = tempfile.TemporaryDirectory(prefix="hls-merger-")
         try:
             playlist = Playlist(self.temp.name, job)
-            prepared = playlist.prepare(source.resolve())
-            self.input_options = hls_input_options(self.ffmpeg, prepared, job)
-            self.probe_options = hls_input_options(self.ffprobe, prepared, job)
-            info = json.loads(job.run([
-                self.ffprobe, "-v", "error", *self.probe_options, "-show_programs", "-show_format", "-of", "json",
-            ]))
+            self.prepared = playlist.prepare(source.resolve())
+            self.probe_options = hls_input_options(self.ffprobe, self.prepared, job)
+            preview_options = [*self.probe_options[:-1], preview_path(self.prepared)]
+
+            def inspect_programs(input_options):
+                info = json.loads(job.run([
+                    self.ffprobe, "-v", "error", *input_options, "-show_programs", "-show_format", "-of", "json",
+                ]))
+                programs = [p for p in info.get("programs", []) if any(
+                    s["codec_type"] in {"video", "audio"} for s in p.get("streams", [])
+                )]
+                return programs, positive_duration(info.get("format", {}).get("duration"))
+
+            try:
+                self.programs, probe_duration = inspect_programs(preview_options)
+            except (MergeError, json.JSONDecodeError):
+                self.programs = []
+            preview_ready = bool(self.programs) and all(
+                (stream.get("codec_name") and stream.get("width") and stream.get("height"))
+                if stream["codec_type"] == "video" else
+                (stream.get("codec_name") and positive_int(stream.get("sample_rate")) and stream.get("channels"))
+                for program in self.programs for stream in program["streams"]
+                if stream["codec_type"] in {"video", "audio"}
+            )
+            if not preview_ready:
+                self.programs, probe_duration = inspect_programs(self.probe_options)
             self.resources = playlist.resources
             self.warnings = sorted(playlist.warnings)
             self.discontinuous = playlist.discontinuous
-            self.programs = [p for p in info.get("programs", []) if any(
-                s["codec_type"] in {"video", "audio"} for s in p.get("streams", [])
-            )]
             self.programs.sort(key=program_quality, reverse=True)
             if not self.programs:
                 raise MergeError("播放列表中未找到可导出的视频或音频流。")
-            self.duration = positive_duration(info.get("format", {}).get("duration")) or None
             for program in self.programs:
-                program["segments"] = playlist.program_segments(prepared, program["program_id"])
-            try:
-                self.measure_rates(job)
-            except MergeError:
-                # Keep probe-reported data available when packet measurement is unavailable.
-                pass
+                program["segments"] = playlist.program_segments(self.prepared, program["program_id"])
+            self.duration = (max(p["segments"].duration for p in self.programs)
+                             or (probe_duration if not preview_ready else None))
+            if preview_ready:
+                try:
+                    self.sampled_rates = self.measure_rates(job, preview_options, sampled=True)
+                except MergeError:
+                    # Keep probe-reported data available when packet sampling is unavailable.
+                    pass
         except BaseException:
             self.close()
             raise
@@ -372,7 +412,7 @@ class Analysis:
     def close(self):
         self.temp.cleanup()
 
-    def measure_rates(self, job):
+    def measure_rates(self, job, input_options, *, sampled=False):
         sizes = defaultdict(int)
         durations = defaultdict(float)
         program_durations = defaultdict(float)
@@ -381,6 +421,7 @@ class Analysis:
                 index = stream["index"]
                 program_durations[index] = max(program_durations[index], program["segments"].duration)
         untimed = set()
+        timestamps = {}
 
         def read_packet(line):
             fields = dict(field.split("=", 1) for field in line.strip().split("|") if "=" in field)
@@ -393,18 +434,32 @@ class Analysis:
                 durations[index] += duration
             else:
                 untimed.add(index)
+            if sampled:
+                try:
+                    timestamp = float(fields.get("dts_time", "nan"))
+                except ValueError:
+                    return
+                if math.isfinite(timestamp):
+                    first, last, count = timestamps.get(index, (timestamp, timestamp, 0))
+                    timestamps[index] = min(first, timestamp), max(last, timestamp), count + 1
 
+        interval = ["-read_intervals", "%+#2048"] if sampled else []
         job.run([
-            self.ffprobe, "-v", "error", *self.probe_options, "-show_packets",
-            "-show_entries", "packet=stream_index,duration_time,size", "-of", "compact=p=0",
+            self.ffprobe, "-v", "error", *interval, *input_options, "-show_packets",
+            "-show_entries", "packet=stream_index,duration_time,dts_time,size", "-of", "compact=p=0",
         ], read_packet)
         rates = {}
         for index, size in sizes.items():
-            fallback = program_durations[index] or self.duration
-            duration = (fallback or durations[index]) if index in untimed else durations[index]
+            duration = durations[index]
+            if index in untimed:
+                if sampled:
+                    first, last, count = timestamps.get(index, (0, 0, 0))
+                    duration = (last - first) * count / (count - 1) if count > 1 else 0
+                else:
+                    duration = program_durations[index] or self.duration or duration
             if duration:
                 rates[index] = round(size * 8 / duration)
-        self.source_rates = rates
+        return rates
 
     def encode_options(self, settings, streams, job, status):
         if self.encoders is None:
@@ -424,7 +479,7 @@ class Analysis:
                 if codec not in {"alac", "flac"}:
                     if self.source_rates is None:
                         status("正在测量原始音视频码率…")
-                        self.measure_rates(job)
+                        self.source_rates = self.measure_rates(job, self.probe_options)
                     reported_rate = str(stream.get("bit_rate", "0"))
                     original_rate = self.source_rates.get(stream["index"])
                     if not original_rate and reported_rate.isdecimal():
@@ -448,6 +503,8 @@ class Analysis:
         if settings is True:
             settings = H264_AAC
         options = self.encode_options(settings, streams, job, status) if settings else []
+        if self.input_options is None:
+            self.input_options = hls_input_options(self.ffmpeg, self.prepared, job)
         status("正在导出 MP4…")
 
         def report_progress(line):

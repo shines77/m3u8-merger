@@ -414,7 +414,7 @@ class MergerWindow:
         segments = program["segments"]
         media = describe_media(
             segments.duration or self.analysis.duration,
-            segments.size if segments.count else None, program["streams"], self.analysis.source_rates,
+            segments.size if segments.count else None, program["streams"], self.analysis.sampled_rates,
         )
         self.set_status(
             f"分析完成，共 {len(self.analysis.programs)} 个可选节目。\n"

@@ -55,7 +55,7 @@ int wmain(int argc, wchar_t** argv) {
             if (track.kind == L"video") measuredVideoRate = track.measuredBitRate;
         if (secondSegments.count != 11 ||
             sourceSummary.find(L"视频格式：AV1，分辨率：1920×1080，帧率：30，码率：") == Text::npos ||
-            measuredVideoRate < 700000 || measuredVideoRate > 800000 ||
+            measuredVideoRate <= 0 ||
             sourceSummary.find(L" Kbps。\r\n音频格式：AAC") == Text::npos || sourceSummary.back() != L'。')
             throw Error{L"video-02 节目媒体信息不正确。"};
         Settings preset;

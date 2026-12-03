@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from media_summary import describe_media, format_duration, format_size
-from merger import Analysis, Job, MergeError, Playlist, find_tools, publish_output
+from merger import Analysis, Job, MergeError, Playlist, find_tools, preview_path, publish_output
 from transcode import TranscodeSettings
 
 
@@ -54,6 +54,27 @@ class DiscontinuityTest(unittest.TestCase):
 
 
 class MediaSummaryTest(unittest.TestCase):
+    def test_long_playlist_preview_keeps_only_opening_segments(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            scratch = root / "prepared"
+            scratch.mkdir()
+            (root / "clip.ts").write_bytes(b"sample")
+            media = root / "media.m3u8"
+            media.write_text(
+                "#EXTM3U\n#EXT-X-TARGETDURATION:2\n" + "#EXTINF:2,\nclip.ts\n" * 890 + "#EXT-X-ENDLIST\n",
+                encoding="utf-8",
+            )
+            master = root / "master.m3u8"
+            master.write_text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nmedia.m3u8\n", encoding="utf-8")
+            playlist = Playlist(scratch, Job())
+            prepared = playlist.prepare(master)
+            media_preview = Path(preview_path(prepared).read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(media_preview.read_text(encoding="utf-8").count("#EXTINF:"), 3)
+            self.assertTrue(media_preview.read_text(encoding="utf-8").endswith("#EXT-X-ENDLIST\n"))
+            stats = playlist.program_segments(prepared, 0)
+            self.assertEqual((stats.count, stats.duration, stats.size), (890, 1780, 890 * 6))
+
     def test_track_sentences_appear_on_separate_lines(self):
         audio = {"index": 0, "codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": 48000,
                  "bit_rate": 128000}

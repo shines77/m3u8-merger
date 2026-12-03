@@ -57,12 +57,13 @@ public:
 private:
     Scratch scratch_;
     Tools tools_;
+    Text prepared_;
     Args ffmpegInput_, probeInput_;
     std::set<Text> resources_;
     bool discontinuous_ = false, measured_ = false;
     std::map<int, long long> rates_;
     std::set<Text> encoders_;
-    void measureRates(const Cancel&);
+    std::map<int, long long> measureRates(const Cancel&, const Args& input, bool sampled);
     Args encode(const std::vector<Stream>&, const Settings&, const Cancel&, const Status&);
 };
 }
