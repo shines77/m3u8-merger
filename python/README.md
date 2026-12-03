@@ -13,14 +13,14 @@ Windows 图形工具。选择本地 HLS 播放列表，按播放列表的顺序�
 
 ## 从源码启动
 
-1. 安装带 Tkinter 的 [Python](https://www.python.org/downloads/windows/)。
-2. 在仓库根目录运行 `python -m pip install -r python/requirements.txt`，安装文件拖放所需的 TkinterDnD2。
-3. 安装 [FFmpeg](https://ffmpeg.org/download.html)。把同一套构建的 `ffmpeg.exe` 和 `ffprobe.exe` 所在目录加入 `PATH`，或把它们放到 `app.pyw` 旁边。转码模式需要带 `libx264` 的构建。
-4. 双击 `python/app.pyw`，或在仓库根目录运行以下命令。
+安装带 Tkinter 的 [Python](https://www.python.org/downloads/windows/)，然后双击 `m3u8-merger.bat` 或 `m3u8-merger-lite.bat`。首次启动会创建本地 `.venv`，并下载安装拖放依赖。源码位于 `src/`，图标位于 `src/res/`。
+
+安装 [FFmpeg](https://ffmpeg.org/download.html)，将工具所在目录加入 `PATH`，或把 `ffmpeg.exe` 和 `ffprobe.exe` 放到 `python/src/`。原有放在 `python/` 的工具也能使用。转码模式需要带 `libx264` 的构建。也可从仓库根目录直接运行源码。
 
 ```powershell
-python python/app.pyw
-python python/app.pyw --light
+python -m pip install -r python/requirements.txt
+python python/src/app.pyw
+python python/src/app.pyw --light
 ```
 
 ## 重新打包
@@ -29,8 +29,8 @@ python python/app.pyw --light
 
 ```powershell
 python -m pip install -r python/requirements-build.txt
-python python/build_windows.py
-python python/build_windows.py --light
+python python/src/build_windows.py
+python python/src/build_windows.py --light
 ```
 
 构建完整版时，打包脚本检查 `app.pyw` 所在目录和当前 `PATH`，也可以用 `--ffmpeg-dir` 指定包含 `ffmpeg.exe` 和 `ffprobe.exe` 的 `bin` 目录。构建轻量版只需 Python 和打包依赖。生成文件位于 `python/dist`。
@@ -47,6 +47,8 @@ python python/build_windows.py --light
 6. 导出成功后，点击「播放 MP4」用 Windows 默认播放器打开刚生成的文件，或点击「打开文件夹」在资源管理器里查看输出目录。
 
 搜索工具、分析和导出等任务运行中，底部的「关闭窗口」按钮不可用。点击右上角关闭会提示确认，默认继续任务。进度条下方的信息自动换行，错误使用红色，导出使用蓝色。
+
+分析时可切换节目查看各自的片段数、总时长、媒体片段大小及轨道参数。字节范围按范围长度计入，播放列表、密钥和独立初始化段不计入媒体片段大小。导出后显示实际生成的 MP4 参数及文件大小。不到一分钟的时长以秒显示，有分钟或小时则显示为 `MM:SS` 或 `HH:MM:SS`。
 
 码率选项是编码目标。转码后的实测平均码率会随编码器和素材变化。编码器和可接受的参数组合取决于 FFmpeg 构建。
 

@@ -135,6 +135,8 @@ struct Result {
     Task task;
     bool cancelled = false;
     Text error, output;
+    MediaInfo media;
+    Segments segments;
     Tools tools{};
     std::unique_ptr<Analysis> analysis;
 };
@@ -191,7 +193,10 @@ protected:
                 controls();
             }
         }
-        if (!busy_ && notification == CBN_SELCHANGE && (id == IDC_MODE || id == IDC_PROGRAM)) suggest();
+        if (!busy_ && notification == CBN_SELCHANGE) {
+            if (id == IDC_PROGRAM) showProgramDetails();
+            else if (id == IDC_MODE) suggest();
+        }
         if (notification == BN_CLICKED) {
             try {
                 switch (id) {
@@ -312,7 +317,9 @@ private:
             showPrograms();
         } else if (result->task == Task::Export) {
             lastExport_ = result->output;
-            status(L"已导出 " + lastExport_, StatusKind::Export);
+            status(L"已导出 " + filename(lastExport_) + L"，合并了 " + result->segments.describe() + L"，" +
+                describeMedia(result->media.duration, result->media.bytes, true, result->media.streams, L"MP4 "),
+                StatusKind::Export);
             SendDlgItemMessage(IDC_PROGRESS, PBM_SETPOS, 100);
         } else {
             if (tools_ != result->tools) clearAnalysis();
@@ -540,10 +547,20 @@ private:
             box.AddString(label.c_str());
         }
         box.SetCurSel(0);
-        suggest();
         SetDlgItemText(IDC_WARNING, analysis_->warning.c_str());
         GetDlgItem(IDC_WARNING)->ShowWindow(analysis_->warning.empty() ? SW_HIDE : SW_SHOW);
-        status(L"分析完成，共 " + std::to_wstring(analysis_->programs.size()) + L" 个可选节目。");
+        showProgramDetails();
+    }
+    void showProgramDetails() {
+        const auto selected = combo(*this, IDC_PROGRAM).GetCurSel();
+        if (!analysis_ || selected < 0) return;
+        suggest();
+        const auto& program = analysis_->programs[selected];
+        const auto& segments = program.segments;
+        status(L"分析完成，共 " + std::to_wstring(analysis_->programs.size()) + L" 个可选节目。\r\n节目 " +
+            std::to_wstring(program.id + 1) + L"：一共 " + segments.describe() + L"，" +
+            describeMedia(segments.duration > 0 ? segments.duration : analysis_->duration,
+                          segments.bytes, segments.count != 0, program.streams));
     }
     void exportVideo() {
         const int index = combo(*this, IDC_PROGRAM).GetCurSel();
@@ -568,9 +585,10 @@ private:
         auto analysis = analysis_.get();
         begin(Task::Export, L"正在导出 MP4…", analysis->duration <= 0,
             [this, analysis, index, mode, settings, collision, output](Result& result, const Cancel& cancel) {
+                result.segments = analysis->programs[index].segments;
                 result.output = analysis->exportMp4(output, index, mode ? &settings : nullptr, collision, cancel,
                     [this](const Text& text) { postStatus(text); },
-                    [this](double value) { PostMessage(ProgressMessage, static_cast<WPARAM>(value)); });
+                    [this](double value) { PostMessage(ProgressMessage, static_cast<WPARAM>(value)); }, &result.media);
             });
     }
     void openExport(bool folder) {

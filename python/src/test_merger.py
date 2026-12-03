@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from merger import Analysis, Job, MergeError, find_tools, publish_output
+from media_summary import describe_media, format_duration, format_size
+from merger import Analysis, Job, MergeError, Playlist, find_tools, publish_output
 from transcode import TranscodeSettings
 
 
@@ -33,7 +34,13 @@ class DiscontinuityTest(unittest.TestCase):
             output = root / "result.mp4"
             analysis = Analysis(source, Job())
             try:
-                analysis.export(output, analysis.programs[0], False, False, Job(), lambda _: None)
+                program = analysis.programs[0]
+                self.assertEqual(program["segments"].describe(), "2 个 ts 文件")
+                self.assertEqual(program["segments"].size, sum((root / name).stat().st_size for name in ("first.ts", "second.ts")))
+                exported, details = analysis.export(output, program, False, False, Job(), lambda _: None, inspect=True)
+                self.assertEqual(details["size"], exported.stat().st_size)
+                self.assertIn("视频格式：MPEG2VIDEO，分辨率：96×64，帧率：10", describe_media(**details))
+                self.assertNotIn("音频格式", describe_media(**details))
             finally:
                 analysis.close()
             subprocess.run([ffmpeg, "-v", "error", "-xerror", "-i", str(output), "-f", "null", "-"], check=True)
@@ -44,6 +51,41 @@ class DiscontinuityTest(unittest.TestCase):
             result = json.loads(info)
             self.assertEqual(int(result["streams"][0]["nb_frames"]), 40)
             self.assertAlmostEqual(float(result["format"]["duration"]), 4.0, places=1)
+
+
+class MediaSummaryTest(unittest.TestCase):
+    def test_duration_and_size_boundaries(self):
+        self.assertEqual([format_duration(seconds) for seconds in (34, 83, 3661)], ["34 秒", "01:23", "01:01:01"])
+        self.assertEqual(
+            [format_size(size) for size in (3453, 9999, 10000, 13450, 999994, 999995, 4130000, 2340000000)],
+            ["3,453 Bytes", "9,999 Bytes", "10.00 KB", "13.45 KB", "999.99 KB", "1.00 MB", "4.13 MB", "2.34 GB"],
+        )
+
+    def test_per_variant_ranges_and_external_audio(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            scratch = root / "prepared"
+            scratch.mkdir()
+            (root / "clip.m4s").write_bytes(b"\0" * 500)
+            (root / "audio.ts").write_bytes(b"\0" * 25)
+            (root / "second.ts").write_bytes(b"\0" * 40)
+            for name, body in {
+                "first.m3u8": "#EXTINF:34,\n#EXT-X-BYTERANGE:120@0\nclip.m4s",
+                "audio.m3u8": "#EXTINF:35,\naudio.ts",
+                "second.m3u8": "#EXTINF:12,\nsecond.ts",
+            }.items():
+                (root / name).write_text(f"#EXTM3U\n{body}\n#EXT-X-ENDLIST\n", encoding="utf-8")
+            master = root / "master.m3u8"
+            master.write_text(
+                '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",URI="audio.m3u8"\n'
+                '#EXT-X-STREAM-INF:BANDWIDTH=100,AUDIO="audio"\nfirst.m3u8\n'
+                '#EXT-X-STREAM-INF:BANDWIDTH=200\nsecond.m3u8\n', encoding="utf-8",
+            )
+            playlist = Playlist(scratch, Job())
+            prepared = playlist.prepare(master)
+            first, second = (playlist.program_segments(prepared, index) for index in range(2))
+            self.assertEqual((first.count, first.ts_count, first.size, first.duration), (2, 1, 145, 35))
+            self.assertEqual((second.count, second.ts_count, second.size, second.duration), (1, 1, 40, 12))
 
 
 class TranscodeTest(unittest.TestCase):

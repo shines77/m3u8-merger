@@ -44,10 +44,11 @@ def validate_tool(name, path, job):
     return str(path)
 
 
-def startup_tools(current, app_dir, job):
+def startup_tools(current, app_dir, job, legacy_dir=None):
     result = {}
     for name in TOOL_NAMES:
-        for path in (current.get(name), app_dir / f"{name}.exe"):
+        executable = f"{name}.exe"
+        for path in (current.get(name), app_dir / executable, legacy_dir / executable if legacy_dir else None):
             if not path:
                 continue
             try:

@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from ffmpeg_tools import TOOL_NAMES, configure_tools, existing_tools, load_tools, search_installations, startup_tools
+from media_summary import describe_media
 from merger import Analysis, Cancelled, Job
 from transcode import H264_AAC, TranscodeSettings
 from transcode_dialog import settings_dialog
@@ -79,9 +80,7 @@ class MergerWindow:
 
         bits = struct.calcsize("P") * 8
         root.title(f"M3U8 转 MP4{' · 轻量版' if light else ''}（{bits} 位版）")
-        icon = Path(__file__).with_name("app.ico")
-        if not getattr(sys, "frozen", False):
-            icon = icon.parent.parent / "cpp" / "app.ico"
+        icon = Path(__file__).with_name("res") / "app.ico"
         if os.name == "nt" and icon.is_file():
             root.iconbitmap(default=str(icon))
         root.minsize(650, 330)
@@ -145,7 +144,7 @@ class MergerWindow:
         self.mode.trace_add("write", self.suggest_output)
         for field in self.tool_paths.values():
             field.trace_add("write", self.tool_path_changed)
-        self.program_box.bind("<<ComboboxSelected>>", self.suggest_output)
+        self.program_box.bind("<<ComboboxSelected>>", self.program_changed)
         self.source_entry.bind("<Return>", lambda _: self.analyze() if self.job is None else None)
         root.protocol("WM_DELETE_WINDOW", self.request_close)
         root.drop_target_register(DND_FILES)
@@ -157,8 +156,12 @@ class MergerWindow:
         self.startup_prompt = None
         self.start_job(
             "startup_tools", "正在检查工具配置…",
-            lambda job: startup_tools(self.tools, application_directory(), job), animated=True,
+            lambda job: startup_tools(self.tools, application_directory(), job, self.legacy_tool_directory()),
+            animated=True,
         )
+
+    def legacy_tool_directory(self):
+        return None if getattr(sys, "frozen", False) else application_directory().parent
 
     def add_tools_controls(self, form):
         self.tools = load_tools(self.tools_history)
@@ -325,6 +328,22 @@ class MergerWindow:
         self.set_status("请选择本地 M3U8 播放列表，或输入路径后点击「分析列表」。")
         self.refresh_controls()
 
+    def program_changed(self, *_):
+        selected = self.program_box.current()
+        if not self.analysis or selected < 0:
+            return
+        self.suggest_output()
+        program = self.analysis.programs[selected]
+        segments = program["segments"]
+        media = describe_media(
+            segments.duration or self.analysis.duration,
+            segments.size if segments.count else None, program["streams"], self.analysis.source_rates,
+        )
+        self.set_status(
+            f"分析完成，共 {len(self.analysis.programs)} 个可选节目。\n"
+            f"节目 {program['program_id'] + 1}：一共 {segments.describe()}，{media}"
+        )
+
     def refresh_controls(self):
         busy = self.job is not None
         for widget in (
@@ -385,12 +404,13 @@ class MergerWindow:
         settings = self.active_settings()
 
         def work(job):
-            return analysis.export(
+            output, details = analysis.export(
                 path, program, settings, overwrite, job,
                 lambda seconds: self.events.put(("progress", seconds)),
                 lambda label: self.events.put(("status", label)),
-                numbered=numbered,
+                numbered=numbered, inspect=True,
             )
+            return output, details, program["segments"]
 
         self.start_job("exported", "正在导出 MP4…", work, animated=analysis.duration is None)
 
@@ -466,13 +486,12 @@ class MergerWindow:
                 self.analysis = value
                 self.program_box["values"] = [program_label(program) for program in value.programs]
                 self.program_box.current(0)
-                self.suggest_output()
                 self.warning.set("\n".join(value.warnings))
-                duration = f"，约 {value.duration:.1f} 秒" if value.duration else ""
-                self.set_status(f"分析完成，共 {len(value.programs)} 个可选节目{duration}。")
+                self.program_changed()
             elif event == "exported":
-                self.last_export = value
-                self.set_status(f"已导出 {value}", "Export.TLabel")
+                self.last_export, details, segments = value
+                media = describe_media(**details, prefix="MP4 ")
+                self.set_status(f"已导出 {self.last_export.name}，合并了 {segments.describe()}，{media}", "Export.TLabel")
             elif event in {"tools", "startup_tools"}:
                 if value != self.tools and self.analysis:
                     self.source_changed()

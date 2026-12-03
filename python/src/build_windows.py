@@ -17,13 +17,14 @@ def main():
     if os.name != "nt":
         parser.error("请在 Windows 中运行此脚本。")
 
-    root = Path(__file__).resolve().parent
-    icon = root.parent / "cpp" / "app.ico"
+    source = Path(__file__).resolve().parent
+    root = source.parent
+    icon = source / "res" / "app.ico"
     work = root / ".build"
     work.mkdir(exist_ok=True)
     command = [
         sys.executable, "-m", "PyInstaller", "--onefile", "--windowed", "--noupx",
-        "--icon", str(icon), "--add-data", f"{icon}:.", "--collect-data", "tkinterdnd2",
+        "--icon", str(icon), "--add-data", f"{icon}:res", "--collect-data", "tkinterdnd2",
         "--name", "M3U8Merger-Lite" if args.light else "M3U8Merger", "--distpath", str(root / "dist"),
         "--workpath", str(work / "pyinstaller"), "--specpath", str(work),
     ]
@@ -49,7 +50,7 @@ def main():
             notice = distribution / name
             if notice.is_file():
                 command.extend(["--add-data", f"{notice}:licenses/ffmpeg"])
-    command.append(str(root / "app.pyw"))
+    command.append(str(source / "app.pyw"))
     subprocess.run(command, check=True)
 
 

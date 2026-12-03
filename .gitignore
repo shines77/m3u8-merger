@@ -100,6 +100,8 @@ data/
 /python/**/*.py[cod]
 /python/ffmpeg.exe
 /python/ffprobe.exe
+/python/src/ffmpeg.exe
+/python/src/ffprobe.exe
 
 # C++ build, local tools and release output
 /cpp/.build/

@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cwctype>
 #include <iomanip>
+#include <locale>
 #include <regex>
 #include <sstream>
 
@@ -103,6 +104,16 @@ Text slashPath(Text path) {
     std::replace(path.begin(), path.end(), L'\\', L'/');
     return path;
 }
+unsigned long long fileSize(const Text& path) {
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &info))
+        throw Error{L"无法读取文件大小。 " + path};
+    return (static_cast<unsigned long long>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+}
+double positiveDuration(const Text& value) {
+    const auto duration = wcstod(value.c_str(), nullptr);
+    return std::isfinite(duration) && duration > 0 ? duration : 0;
+}
 class Playlist {
 public:
     Playlist(const Text& scratch, std::set<Text>& resources, const Cancel& cancel)
@@ -122,21 +133,37 @@ public:
         Text result = L"#EXTM3U\n";
         Values variables;
         const auto query = queryParams(uri);
-        int segments = 0;
+        Segments media;
+        std::vector<std::pair<Text, Values>> variants;
+        std::map<std::pair<Text, Text>, Args> renditions;
+        Values groups;
+        double segmentDuration = 0;
+        unsigned long long byteRange = 0;
         bool master = false, variant = false, closed = false;
         auto resolve = [&](const Text& uriRef, bool sublist) -> Text {
             auto path = uriFile(uriRef, parent(source));
-            if (sublist) return slashPath(prepare(path, variables, uriRef));
+            if (sublist) return prepare(path, variables, uriRef);
             resources_.insert(lower(path));
-            return slashPath(path);
+            return path;
         };
         while (std::getline(input, line)) {
             check(cancel_);
             line = trim(line);
             if (line.empty()) continue;
             if (line.front() != L'#') {
-                result += resolve(substitute(line, variables), variant) + L'\n';
-                if (!variant) ++segments;
+                const auto path = resolve(substitute(line, variables), variant);
+                result += slashPath(path) + L'\n';
+                if (variant) {
+                    variants.emplace_back(path, groups);
+                } else {
+                    ++media.count;
+                    if (!byteRange && filename(path).size() >= 3 &&
+                        lower(path.substr(path.size() - 3)) == L".ts") ++media.tsCount;
+                    media.bytes += byteRange ? byteRange : fileSize(path);
+                    media.duration += segmentDuration;
+                    segmentDuration = 0;
+                    byteRange = 0;
+                }
                 variant = false;
                 continue;
             }
@@ -163,6 +190,9 @@ public:
             if (tag == L"#EXT-X-ENDLIST") closed = true;
             if (tag == L"#EXT-X-DISCONTINUITY") discontinuous = true;
             value = substitute(value, variables);
+            if (tag == L"#EXTINF") segmentDuration = positiveDuration(value);
+            else if (tag == L"#EXT-X-BYTERANGE") byteRange = std::max(0LL, _wtoi64(value.c_str()));
+            else if (tag == L"#EXT-X-STREAM-INF") groups = attributes(value);
             if (tag == L"#EXT-X-KEY" || tag == L"#EXT-X-SESSION-KEY") {
                 auto a = attributes(value);
                 const auto method = a[L"METHOD"];
@@ -179,19 +209,40 @@ public:
                 }
                 if (!attribute.empty()) {
                     auto uriValue = resolve(pathText(attribute[2].str()), tag == L"#EXT-X-MEDIA");
-                    value.replace(attribute.position(2), attribute.length(2), L"\"" + uriValue + L"\"");
+                    if (tag == L"#EXT-X-MEDIA") {
+                        auto fields = attributes(value);
+                        renditions[{fields[L"TYPE"], fields[L"GROUP-ID"]}].push_back(uriValue);
+                    }
+                    value.replace(attribute.position(2), attribute.length(2), L"\"" + slashPath(uriValue) + L"\"");
                 }
             }
             result += tag + (colon == Text::npos ? Text{} : L":" + value) + L'\n';
         }
-        if (variant || (!master && !segments)) throw Error{L"列表没有可导出的完整片段或变体。 " + source};
+        if (variant || (!master && !media.count)) throw Error{L"列表没有可导出的完整片段或变体。 " + source};
         if (!master && !closed) {
             result += L"#EXT-X-ENDLIST\n";
             snapshot = true;
         }
         writeFile(output, utf8(result));
+        media_[output] = media;
+        for (auto& item : variants) {
+            std::set<Text> paths{item.first};
+            for (const auto type : {L"AUDIO", L"VIDEO"}) {
+                const auto found = renditions.find({type, item.second[type]});
+                if (found != renditions.end()) paths.insert(found->second.begin(), found->second.end());
+            }
+            variants_[output].push_back(std::move(paths));
+        }
         ancestors_.erase(lower(source));
         return output;
+    }
+    Segments programSegments(const Text& root, int index) const {
+        const auto variants = variants_.find(root);
+        if (variants == variants_.end()) return media_.at(root);
+        Segments result;
+        if (index >= 0 && static_cast<size_t>(index) < variants->second.size())
+            for (const auto& path : variants->second[index]) result.addPlaylist(media_.at(path));
+        return result;
     }
     bool snapshot = false, partial = false, discontinuous = false;
 private:
@@ -199,6 +250,8 @@ private:
     std::set<Text>& resources_;
     const Cancel& cancel_;
     std::set<Text> ancestors_;
+    std::map<Text, Segments> media_;
+    std::map<Text, std::vector<std::set<Text>>> variants_;
     unsigned next_ = 0;
 };
 
@@ -212,12 +265,20 @@ Args inputOptions(const Text& tool, const Text& source, const Cancel& cancel) {
     return result;
 }
 int number(const Text& text) { return static_cast<int>(wcstol(text.c_str(), nullptr, 10)); }
-void parseProbe(const std::string& raw, std::vector<Program>& programs, double& duration) {
+double parseFrameRate(const Text& value) {
+    const auto slash = value.find(L'/');
+    const auto denominator = slash == Text::npos ? 1 : positiveDuration(value.substr(slash + 1));
+    return denominator > 0 ? positiveDuration(value) / denominator : 0;
+}
+const Text streamFields =
+    L"stream=index,codec_name,codec_type,width,height,bit_rate,sample_rate,channels,channel_layout,avg_frame_rate,r_frame_rate";
+void parseProbe(const std::string& raw, std::vector<Program>& programs, double& duration, std::vector<Stream>* streams = nullptr) {
     std::wistringstream data(wide(raw));
     Text line;
     Program program;
     Stream track;
     bool inProgram = false, inStream = false;
+    double averageRate = 0;
     std::map<int, Text> languages;
     while (std::getline(data, line)) {
         line = trim(line);
@@ -229,10 +290,14 @@ void parseProbe(const std::string& raw, std::vector<Program>& programs, double& 
             inProgram = false;
             continue;
         }
-        if (line == L"[STREAM]") { track = Stream(); inStream = true; continue; }
+        if (line == L"[STREAM]") { track = Stream(); averageRate = 0; inStream = true; continue; }
         if (line == L"[/STREAM]") {
+            if (averageRate > 0) track.frameRate = averageRate;
             if (inProgram) program.streams.push_back(track);
-            else if (!track.language.empty()) languages[track.index] = track.language;
+            else {
+                if (!track.language.empty()) languages[track.index] = track.language;
+                if (streams) streams->push_back(track);
+            }
             inStream = false;
             continue;
         }
@@ -246,13 +311,16 @@ void parseProbe(const std::string& raw, std::vector<Program>& programs, double& 
             else if (key == L"width") track.width = number(value);
             else if (key == L"height") track.height = number(value);
             else if (key == L"channels") track.channels = number(value);
+            else if (key == L"channel_layout") track.channelLayout = value;
             else if (key == L"sample_rate") track.sampleRate = number(value);
             else if (key == L"bit_rate") track.bitRate = _wtoi64(value.c_str());
+            else if (key == L"avg_frame_rate") averageRate = parseFrameRate(value);
+            else if (key == L"r_frame_rate") track.frameRate = parseFrameRate(value);
             else if (key == L"TAG:language") track.language = value;
         } else if (inProgram) {
             if (key == L"program_id") program.id = number(value);
             if (key == L"TAG:variant_bitrate") program.bitrate = number(value);
-        } else if (key == L"duration") duration = wcstod(value.c_str(), nullptr);
+        } else if (key == L"duration") duration = positiveDuration(value);
     }
     for (auto& item : programs) for (auto& stream : item.streams)
         if (stream.language.empty()) stream.language = languages[stream.index];
@@ -343,6 +411,95 @@ Tools searchTools(Tools configured, const Text& folder, const Cancel& cancel, co
 bool Program::hasVideo() const {
     return std::any_of(streams.begin(), streams.end(), [](const Stream& track) { return track.kind == L"video"; });
 }
+void Segments::addPlaylist(const Segments& other) {
+    count += other.count;
+    tsCount += other.tsCount;
+    bytes += other.bytes;
+    duration = std::max(duration, other.duration);
+}
+Text Segments::describe() const {
+    if (!count) return L"数量未知的媒体片段";
+    return std::to_wstring(count) + (count == tsCount ? L" 个 ts 文件" : L" 个媒体片段");
+}
+namespace {
+Text durationText(double duration) {
+    if (duration <= 0) return L"未知";
+    const auto seconds = static_cast<long long>(std::round(duration));
+    const auto hours = seconds / 3600, minutes = seconds / 60 % 60;
+    if (!hours && !minutes) return std::to_wstring(seconds) + L" 秒";
+    std::wostringstream text;
+    text << std::setfill(L'0');
+    if (hours) text << std::setw(2) << hours << L':';
+    text << std::setw(2) << minutes << L':' << std::setw(2) << seconds % 60;
+    return text.str();
+}
+Text sizeText(unsigned long long bytes) {
+    if (bytes < 10000) {
+        auto digits = std::to_wstring(bytes);
+        if (digits.size() == 4) digits.insert(1, L",");
+        return digits + L" Bytes";
+    }
+    const wchar_t* units[] = {L"KB", L"MB", L"GB", L"TB", L"PB"};
+    unsigned long long scale = 1000;
+    for (size_t index = 0; ; ++index, scale *= 1000) {
+        const auto hundredths = (bytes / scale) * 100 + ((bytes % scale) * 100 + scale / 2) / scale;
+        if (hundredths < 100000 || index == 4) {
+            std::wostringstream text;
+            text << hundredths / 100 << L'.' << std::setfill(L'0') << std::setw(2) << hundredths % 100
+                 << L' ' << units[index];
+            return text.str();
+        }
+    }
+}
+Text unitValue(long long value, const Text& unit) {
+    return value > 0 ? std::to_wstring(value) + unit : L"未知";
+}
+Text frameRateText(double rate) {
+    if (rate <= 0) return L"未知";
+    std::wostringstream text;
+    text.imbue(std::locale::classic());
+    text << std::fixed << std::setprecision(3) << rate;
+    auto value = text.str();
+    value.erase(value.find_last_not_of(L'0') + 1);
+    if (value.back() == L'.') value.pop_back();
+    return value;
+}
+Text channelText(const Stream& stream) {
+    if (stream.channels == 1) return L"单声道";
+    if (stream.channels == 2) return L"双声道";
+    if (stream.channels == 6 && starts(stream.channelLayout, L"5.1")) return L"5.1";
+    return unitValue(stream.channels, L" 声道");
+}
+}
+Text describeMedia(double duration, unsigned long long bytes, bool knownSize, const std::vector<Stream>& streams,
+                   const Text& prefix) {
+    auto summary = prefix + L"视频总时长：" + durationText(duration) + L"，文件大小：" +
+        (knownSize ? sizeText(bytes) : L"未知") + L"。";
+    Text videoDetails, audioDetails;
+    for (const auto& stream : streams) {
+        const bool video = stream.kind == L"video";
+        if (!video && stream.kind != L"audio") continue;
+        auto codec = stream.codec.empty() ? Text(L"未知") : stream.codec;
+        std::transform(codec.begin(), codec.end(), codec.begin(), [](wchar_t ch) { return static_cast<wchar_t>(towupper(ch)); });
+        if (codec == L"H264") codec = L"H.264";
+        if (codec == L"HEVC") codec = L"H.265 / HEVC";
+        const auto rate = stream.measuredBitRate > 0 ? stream.measuredBitRate : stream.bitRate;
+        const auto bitrate = unitValue(rate > 0 ? std::max(1LL, (rate + 500) / 1000) : 0, L" Kbps");
+        auto& details = video ? videoDetails : audioDetails;
+        if (!details.empty()) details += L"，";
+        if (video) {
+            const auto resolution = stream.width > 0 && stream.height > 0 ?
+                std::to_wstring(stream.width) + L"×" + std::to_wstring(stream.height) : L"未知";
+            details += L"视频格式：" + codec + L"，分辨率：" + resolution + L"，帧率：" +
+                frameRateText(stream.frameRate) + L"，码率：" + bitrate;
+        } else {
+            details += L"音频格式：" + codec + L"，声道：" + channelText(stream) +
+                L"，采样率：" + unitValue(stream.sampleRate, L" Hz") + L"，比特率：" + bitrate;
+        }
+    }
+    if (videoDetails.empty() && audioDetails.empty()) return summary;
+    return summary + L"\r\n" + videoDetails + (videoDetails.empty() || audioDetails.empty() ? L"" : L"，") + audioDetails;
+}
 
 Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel) : tools_(tools) {
     Playlist playlist(scratch_.path, resources_, cancel);
@@ -352,10 +509,17 @@ Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel)
     Args command{tools_[1], L"-v", L"error"};
     append(command, probeInput_);
     append(command, {L"-show_entries",
-        L"program=program_id:program_tags=variant_bitrate:stream=index,codec_name,codec_type,width,height,bit_rate,sample_rate,channels:stream_tags=language:format=duration",
+        L"program=program_id:program_tags=variant_bitrate:" + streamFields + L":stream_tags=language:format=duration",
         L"-of", L"default"});
     parseProbe(runProcess(command, cancel), programs, duration);
     if (programs.empty()) throw Error{L"播放列表中没有可导出的音轨或视频。"};
+    for (auto& program : programs) program.segments = playlist.programSegments(prepared, program.id);
+    try { measureRates(cancel); }
+    catch (const Error&) { /* Show probe-reported data even if packet measurement fails. */ }
+    for (auto& program : programs) for (auto& track : program.streams) {
+        const auto rate = rates_.find(track.index);
+        if (rate != rates_.end()) track.measuredBitRate = rate->second;
+    }
     discontinuous_ = playlist.discontinuous;
     if (playlist.snapshot) warning += L"播放列表尚未结束，导出当前本地快照。 ";
     if (playlist.partial) warning += L"低延迟 HLS 仅导出完整片段。";
@@ -364,6 +528,9 @@ Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel)
 void Analysis::measureRates(const Cancel& cancel) {
     std::map<int, long long> size;
     std::map<int, double> time;
+    std::map<int, double> programTime;
+    for (const auto& program : programs) for (const auto& track : program.streams)
+        programTime[track.index] = std::max(programTime[track.index], program.segments.duration);
     std::set<int> untimed;
     Args command{tools_[1], L"-v", L"error"};
     append(command, probeInput_);
@@ -385,7 +552,8 @@ void Analysis::measureRates(const Cancel& cancel) {
         if (seconds <= 0) untimed.insert(id);
     });
     for (const auto& item : size) {
-        const double seconds = untimed.count(item.first) && duration > 0 ? duration : time[item.first];
+        const auto fallback = programTime[item.first] > 0 ? programTime[item.first] : duration;
+        const double seconds = untimed.count(item.first) && fallback > 0 ? fallback : time[item.first];
         if (seconds > 0) rates_[item.first] = static_cast<long long>(std::round(item.second * 8.0 / seconds));
     }
     measured_ = true;
@@ -459,7 +627,7 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
 }
 
 Text Analysis::exportMp4(const Text& output, size_t program, const Settings* settings, Collision collision,
-                         const Cancel& cancel, const Status& status, const Progress& progress) {
+                         const Cancel& cancel, const Status& status, const Progress& progress, MediaInfo* details) {
     const auto destination = fullPath(output);
     if (collision != Collision::Numbered && resources_.count(lower(destination))) throw Error{L"输出路径是输入文件。"};
     if (collision == Collision::Exclusive && exists(destination)) throw Error{L"输出文件已存在。"};
@@ -484,6 +652,16 @@ Text Analysis::exportMp4(const Text& output, size_t program, const Settings* set
             progress(std::max(0.0, std::min(99.0, _atoi64(line.c_str() + 12) * 0.0001 / duration)));
     });
     if (!isFile(file)) throw Error{L"未生成有效 MP4。"};
+    if (details) {
+        *details = MediaInfo();
+        details->bytes = fileSize(file);
+        try {
+            std::vector<Program> unused;
+            const auto probe = runProcess({tools_[1], L"-v", L"error", L"-show_entries", streamFields + L":format=duration",
+                                          L"-of", L"default", file}, cancel);
+            parseProbe(probe, unused, details->duration, &details->streams);
+        } catch (const Error&) { /* A metadata failure does not discard the completed export. */ }
+    }
     for (unsigned index = 1; ; ++index) {
         check(cancel);
         const auto path = collision == Collision::Numbered ? numberedPath(destination, index) : destination;

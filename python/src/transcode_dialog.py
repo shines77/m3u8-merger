@@ -46,11 +46,11 @@ def settings_dialog(parent, current):
         size_label if not current.size or size_label in RESOLUTIONS else "自定义",
     )
     fps = numeric_field(video, 3, "帧率 (fps)", "原始帧率", FRAME_RATES, current.frame_rate)
-    video_rate = numeric_field(video, 4, "码率 (kbps)", "原始码率", VIDEO_RATES, current.video_rate)
+    video_rate = numeric_field(video, 4, "码率 (Kbps)", "原始码率", VIDEO_RATES, current.video_rate)
     audio_codec = field(audio, 0, "音频编码器", (original, *AUDIO_CODECS), label_for(AUDIO_CODECS, current.audio_codec, original))
     channels = field(audio, 1, "声道", CHANNELS, label_for(CHANNELS, current.channels, "双声道"))
     sampling = numeric_field(audio, 3, "采样率 (Hz)", "原始采样率", SAMPLE_RATES, current.sample_rate)
-    audio_rate = numeric_field(audio, 4, "比特率 (kbps)", "原始比特率", AUDIO_RATES, current.audio_rate)
+    audio_rate = numeric_field(audio, 4, "比特率 (Kbps)", "原始比特率", AUDIO_RATES, current.audio_rate)
 
     dimensions = ttk.Frame(video)
     dimensions.grid(row=2, column=1, sticky="w", padx=(10, 0))

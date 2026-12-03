@@ -17,19 +17,44 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (tools[0].empty() || tools[1].empty()) throw Error{L"测试需要 FFmpeg、FFprobe。"};
         Scratch output;
+        const auto bytes = describeMedia(34, 9999, true, {});
+        const auto kilobytes = describeMedia(83, 10000, true, {});
+        const auto megabytes = describeMedia(3661, 999995, true, {});
+        if (bytes.find(L"34 秒，文件大小：9,999 Bytes") == Text::npos ||
+            kilobytes.find(L"01:23，文件大小：10.00 KB") == Text::npos ||
+            megabytes.find(L"01:01:01，文件大小：1.00 MB") == Text::npos)
+            throw Error{L"媒体时长或文件大小格式不正确。"};
         const auto audioOutput = join(output.path, L"index.mp4");
         writeFile(audioOutput, "original");
         Analysis first(join(argv[1], L"video-01\\index.m3u8"), tools, cancel);
         if (first.programs[0].hasVideo()) throw Error{L"video-01 应只有音频。"};
-        const auto numbered = first.exportMp4(audioOutput, 0, nullptr, Collision::Numbered, cancel, status, progress);
+        const auto& firstSegments = first.programs[0].segments;
+        if (firstSegments.count != 23 || firstSegments.tsCount != 23 || !firstSegments.bytes || firstSegments.duration < 68)
+            throw Error{L"video-01 输入片段统计不正确。"};
+        MediaInfo audioDetails;
+        const auto numbered = first.exportMp4(audioOutput, 0, nullptr, Collision::Numbered, cancel, status, progress, &audioDetails);
         if (filename(numbered) != L"index-001.mp4" || readFile(audioOutput) != "original")
             throw Error{L"递增另存未保留原文件。"};
         const auto firstInfo = runProcess({tools[1], L"-v", L"error", L"-show_entries", L"stream=codec_name",
                                             L"-of", L"csv=p=0", numbered}, cancel);
         if (firstInfo.find("aac") == std::string::npos) throw Error{L"video-01 输出缺少 AAC。"};
+        const auto audioSummary = describeMedia(audioDetails.duration, audioDetails.bytes, true, audioDetails.streams);
+        if (audioDetails.bytes != readFile(numbered).size() || audioSummary.find(L"音频格式：AAC") == Text::npos ||
+            audioSummary.find(L"视频格式：") != Text::npos)
+            throw Error{L"video-01 输出媒体信息不正确。"};
         runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", numbered, L"-f", L"null", L"-"}, cancel);
         const auto videoOutput = join(output.path, L"index-h264.mp4");
         Analysis second(join(argv[1], L"video-02\\index.m3u8"), tools, cancel);
+        const auto& secondProgram = second.programs[0];
+        const auto& secondSegments = secondProgram.segments;
+        const auto sourceSummary = describeMedia(secondSegments.duration, secondSegments.bytes, true, secondProgram.streams);
+        long long measuredVideoRate = 0;
+        for (const auto& track : secondProgram.streams)
+            if (track.kind == L"video") measuredVideoRate = track.measuredBitRate;
+        if (secondSegments.count != 11 ||
+            sourceSummary.find(L"视频格式：AV1，分辨率：1920×1080，帧率：30，码率：") == Text::npos ||
+            measuredVideoRate < 700000 || measuredVideoRate > 800000)
+            throw Error{L"video-02 节目媒体信息不正确。"};
         Settings preset;
         preset.video = L"h264";
         preset.audio = L"aac";

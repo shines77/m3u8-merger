@@ -15,12 +15,28 @@ Tools searchTools(Tools configured, const Text& folder, const Cancel&, const Sta
 
 struct Stream {
     int index = 0, width = 0, height = 0, channels = 0, sampleRate = 0;
-    long long bitRate = 0;
-    Text codec, kind, language;
+    long long bitRate = 0, measuredBitRate = 0;
+    double frameRate = 0;
+    Text codec, kind, language, channelLayout;
 };
+struct Segments {
+    size_t count = 0, tsCount = 0;
+    unsigned long long bytes = 0;
+    double duration = 0;
+    void addPlaylist(const Segments&);
+    Text describe() const;
+};
+struct MediaInfo {
+    std::vector<Stream> streams;
+    double duration = 0;
+    unsigned long long bytes = 0;
+};
+Text describeMedia(double duration, unsigned long long bytes, bool knownSize, const std::vector<Stream>&,
+                   const Text& prefix = {});
 struct Program {
     int id = 0, bitrate = 0;
     std::vector<Stream> streams;
+    Segments segments;
     bool hasVideo() const;
 };
 struct Settings {
@@ -32,7 +48,8 @@ enum class Collision { Exclusive, Replace, Numbered };
 class Analysis {
 public:
     Analysis(const Text& source, const Tools&, const Cancel&);
-    Text exportMp4(const Text& output, size_t program, const Settings*, Collision, const Cancel&, const Status&, const Progress&);
+    Text exportMp4(const Text& output, size_t program, const Settings*, Collision, const Cancel&, const Status&,
+                   const Progress&, MediaInfo* details = nullptr);
     std::vector<Program> programs;
     Text warning;
     double duration = 0;

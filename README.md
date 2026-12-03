@@ -10,3 +10,5 @@
 C++ 便携版使用本机 FFmpeg 和 FFprobe。全用户安装版使用与 x64 便携版相同的应用 EXE，并将两个 x64 工具放在应用目录。安装脚本位于 [cpp/install](cpp/install/)。
 
 两个本地示例位于 `samples/video-01` 和 `samples/video-02`。以各自的 `index.m3u8` 作为入口。
+
+Python 和 C++ 源码分别位于 [python/src](python/src/) 和 [cpp/src](cpp/src/)，资源位于各自的 `src/res/`。

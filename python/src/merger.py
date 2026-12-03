@@ -1,7 +1,6 @@
 """Prepare local HLS playlists and export the chosen program with FFmpeg."""
 
 import json
-import math
 import os
 from collections import defaultdict
 from itertools import count
@@ -14,6 +13,7 @@ import tempfile
 import threading
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from media_summary import Segments, positive_duration, positive_int
 from transcode import H264_AAC, track_options
 
 
@@ -64,6 +64,8 @@ class Playlist:
         self.resources = set()
         self.warnings = set()
         self.cache = {}
+        self.media = {}
+        self.variants = {}
         self.next_index = 0
         self.discontinuous = False
 
@@ -88,7 +90,11 @@ class Playlist:
         result = ["#EXTM3U"]
         next_variant = False
         master = False
-        segments = 0
+        media = Segments()
+        variants = []
+        renditions = defaultdict(list)
+        variant_groups = {}
+        segment_duration = byte_range = 0
         closed = False
 
         def resolve(uri, playlist=False):
@@ -113,9 +119,16 @@ class Playlist:
             if not line:
                 continue
             if not line.startswith("#"):
-                result.append(resolve(VARIABLE.sub(substitute, line), next_variant))
-                if not next_variant:
-                    segments += 1
+                path = Path(resolve(VARIABLE.sub(substitute, line), next_variant))
+                result.append(path.as_posix())
+                if next_variant:
+                    variants.append((path, variant_groups))
+                else:
+                    media.count += 1
+                    media.ts_count += path.suffix.lower() == ".ts" and not byte_range
+                    media.size += byte_range or path.stat().st_size
+                    media.duration += segment_duration
+                    segment_duration = byte_range = 0
                 next_variant = False
                 continue
             if not line.startswith("#EXT"):
@@ -150,6 +163,12 @@ class Playlist:
             if tag == "#EXT-X-DISCONTINUITY":
                 self.discontinuous = True
             value = VARIABLE.sub(substitute, value)
+            if tag == "#EXTINF":
+                segment_duration = positive_duration(value.partition(",")[0])
+            elif tag == "#EXT-X-BYTERANGE":
+                byte_range = positive_int(value.partition("@")[0])
+            elif tag == "#EXT-X-STREAM-INF":
+                variant_groups = attributes(value)
             if tag in {"#EXT-X-KEY", "#EXT-X-SESSION-KEY"}:
                 attrs = attributes(value)
                 method = attrs.get("METHOD")
@@ -166,16 +185,36 @@ class Playlist:
                         path = resolve(match[2].strip('"'), tag == "#EXT-X-MEDIA")
                         if '"' in path:
                             raise MergeError("URI 属性引用的路径不能包含双引号。")
+                        if tag == "#EXT-X-MEDIA":
+                            fields = attributes(value)
+                            renditions[fields.get("TYPE"), fields.get("GROUP-ID")].append(Path(path))
                         value = value[:match.start(2)] + f'"{path}"' + value[match.end(2):]
             result.append(tag + (":" + value if ":" in line else ""))
-        if next_variant or (not master and not segments):
+        if next_variant or (not master and not media.count):
             raise MergeError(f"播放列表没有可导出的完整片段或变体：{source.name}")
         if not master and not closed:
             result.append("#EXT-X-ENDLIST")
             self.warnings.add("播放列表尚未结束，导出当前本地快照中的完整片段。")
         output.write_text("\n".join(result) + "\n", encoding="utf-8")
+        self.media[output] = media
+        if variants:
+            selected = []
+            for path, groups in variants:
+                sources = [path]
+                for kind in ("AUDIO", "VIDEO"):
+                    sources.extend(renditions.get((kind, groups.get(kind)), ()))
+                selected.append(tuple(dict.fromkeys(sources)))
+            self.variants[output] = selected
         self.cache[cache_key] = output
         return output
+
+    def program_segments(self, root, index):
+        variants = self.variants.get(root, [(root,)])
+        media = Segments()
+        if 0 <= index < len(variants):
+            for path in variants[index]:
+                media.add_playlist(self.media[path])
+        return media
 
 
 class Job:
@@ -251,7 +290,10 @@ def find_tools():
         nearby = Path(__file__).with_name(name + (".exe" if os.name == "nt" else ""))
         if getattr(sys, "frozen", False) and not nearby.is_file():
             raise MergeError(f"EXE 中缺少内置的 {nearby.name}，请重新获取完整打包文件。")
-        executable = str(nearby) if nearby.is_file() else shutil.which(name)
+        previous_location = nearby.parent.parent / nearby.name
+        executable = next(
+            (str(path) for path in (nearby, previous_location) if path.is_file()), None,
+        ) or shutil.which(name)
         if not executable:
             raise MergeError(f"找不到 {name}。请将 FFmpeg 的 bin 目录加入 PATH，或将两个程序放在应用目录。")
         tools.append(executable)
@@ -315,8 +357,14 @@ class Analysis:
             self.programs.sort(key=program_quality, reverse=True)
             if not self.programs:
                 raise MergeError("播放列表中未找到可导出的视频或音频流。")
-            duration = float(info.get("format", {}).get("duration", "nan"))
-            self.duration = duration if math.isfinite(duration) and duration > 0 else None
+            self.duration = positive_duration(info.get("format", {}).get("duration")) or None
+            for program in self.programs:
+                program["segments"] = playlist.program_segments(prepared, program["program_id"])
+            try:
+                self.measure_rates(job)
+            except MergeError:
+                # Keep probe-reported data available when packet measurement is unavailable.
+                pass
         except BaseException:
             self.close()
             raise
@@ -327,6 +375,11 @@ class Analysis:
     def measure_rates(self, job):
         sizes = defaultdict(int)
         durations = defaultdict(float)
+        program_durations = defaultdict(float)
+        for program in self.programs:
+            for stream in program["streams"]:
+                index = stream["index"]
+                program_durations[index] = max(program_durations[index], program["segments"].duration)
         untimed = set()
 
         def read_packet(line):
@@ -335,11 +388,11 @@ class Analysis:
                 return
             index = int(fields["stream_index"])
             sizes[index] += int(fields["size"])
-            duration = fields.get("duration_time", "N/A")
-            if duration == "N/A" or float(duration) <= 0:
-                untimed.add(index)
+            duration = positive_duration(fields.get("duration_time"))
+            if duration:
+                durations[index] += duration
             else:
-                durations[index] += float(duration)
+                untimed.add(index)
 
         job.run([
             self.ffprobe, "-v", "error", *self.probe_options, "-show_packets",
@@ -347,7 +400,8 @@ class Analysis:
         ], read_packet)
         rates = {}
         for index, size in sizes.items():
-            duration = (self.duration or durations[index]) if index in untimed else durations[index]
+            fallback = program_durations[index] or self.duration
+            duration = (fallback or durations[index]) if index in untimed else durations[index]
             if duration:
                 rates[index] = round(size * 8 / duration)
         self.source_rates = rates
@@ -380,7 +434,8 @@ class Analysis:
             options += track_options(settings, stream, index, self.encoders, original_rate)
         return options
 
-    def export(self, destination, program, settings, overwrite, job, progress, status=lambda _: None, *, numbered=False):
+    def export(self, destination, program, settings, overwrite, job, progress, status=lambda _: None,
+               *, numbered=False, inspect=False):
         destination = destination.absolute()
         if not numbered and destination.resolve() in self.resources:
             raise MergeError("输出路径与播放列表引用的源文件相同。")
@@ -414,9 +469,20 @@ class Analysis:
             job.run([*command, "-movflags", "+faststart", str(temporary)], report_progress)
             if not temporary.is_file() or not temporary.stat().st_size:
                 raise MergeError("未生成有效的 MP4 文件。")
+            if inspect:
+                details = {"duration": 0, "size": temporary.stat().st_size, "streams": []}
+                try:
+                    info = json.loads(job.run([
+                        self.ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(temporary),
+                    ]))
+                    details["duration"] = positive_duration(info.get("format", {}).get("duration"))
+                    details["streams"] = info.get("streams", [])
+                except (MergeError, ValueError):
+                    pass
             with job.lock:
                 job.check()
-                return publish_output(temporary, destination, overwrite, numbered)
+                output = publish_output(temporary, destination, overwrite, numbered)
+            return (output, details) if inspect else output
 
 
 def program_quality(program):

@@ -36,3 +36,7 @@
 
 - 当前 C++ 便携版提供 x86 和 x64 两种架构。全用户安装版使用 x64 应用、x64 FFmpeg 和 x64 FFprobe。C++ 架构以本节为准。
 - C++ 安装脚本集中在 `cpp/install/`，使用 Inno Setup。当前阶段验证便携版，安装版待功能稳定后再打包。
+
+## 源码与资源目录
+
+- 两版源码分别位于 `python/src/` 和 `cpp/src/`，资源位于各自的 `src/res/`。Python 首次从批处理启动时，将运行依赖装入项目本地 `python/.venv/`。
