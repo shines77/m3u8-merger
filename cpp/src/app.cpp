@@ -466,10 +466,13 @@ private:
             progress_.value(1000);
         } else {
             const auto& toolSet = result->toolSet;
+            const bool defaultHardware = result->task != Task::Tools || hardware_.empty() ||
+                !samePath(tools_[0], toolSet.tools[0]);
             if (tools_ != toolSet.tools) clearAnalysis();
             tools_ = toolSet.tools;
             hardware_ = toolSet.hardware;
-            if (hardware_.empty()) CheckDlgButton(IDC_HARDWARE, BST_UNCHECKED);
+            if (defaultHardware || hardware_.empty())
+                CheckDlgButton(IDC_HARDWARE, hardware_.empty() ? BST_UNCHECKED : BST_CHECKED);
             changing_ = true;
             setPath(IDC_FFMPEG, tools_[0]);
             setPath(IDC_FFPROBE, tools_[1]);

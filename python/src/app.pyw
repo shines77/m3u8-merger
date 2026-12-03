@@ -770,15 +770,19 @@ class MergerWindow:
                 self.set_status(f"已导出 “{self.last_export}”，合并了 {segments.describe()}，{media}", "Export.TLabel")
             elif event == "hardware":
                 versions, self.hardware, issue = value
+                self.use_hardware.set(bool(self.hardware))
                 self.set_status(tool_ready_message(versions, issue) if versions else issue,
                                 "TLabel" if versions else "Error.TLabel")
             elif event == "search_results":
                 self.update_progress(100)
                 self.apply_search_result(*value)
             elif event in {"tools", "startup_tools", "searched_tools"}:
-                value, versions, (self.hardware, issue) = value
-                if not self.hardware:
-                    self.use_hardware.set(False)
+                value, versions, (hardware, issue) = value
+                default_hardware = (event != "tools" or not self.hardware
+                                    or Path(self.tools.get("ffmpeg", "")) != Path(value.get("ffmpeg", "")))
+                self.hardware = hardware
+                if default_hardware or not hardware:
+                    self.use_hardware.set(bool(hardware))
                 if value != self.tools and self.analysis:
                     self.clear_analysis()
                 self.tools = value
