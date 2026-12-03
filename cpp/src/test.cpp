@@ -62,7 +62,7 @@ int wmain(int argc, wchar_t** argv) {
         long long measuredVideoRate = 0;
         for (const auto& track : secondProgram.streams)
             if (track.kind == L"video") measuredVideoRate = track.measuredBitRate;
-        if (secondSegments.count != 11 ||
+        if (secondSegments.count != 1 || secondSegments.tsCount != 1 || secondSegments.duration != 4 ||
             sourceSummary.find(L"视频格式：AV1，分辨率：1920×1080，帧率：30，码率：") == Text::npos ||
             measuredVideoRate <= 0 ||
             sourceSummary.find(L" Kbps。\r\n音频格式：AAC") == Text::npos || sourceSummary.back() != L'。')
@@ -76,13 +76,15 @@ int wmain(int argc, wchar_t** argv) {
         const auto info = runProcess({tools[1], L"-v", L"error", L"-show_entries",
             L"stream=codec_name,width,height,sample_rate,channels,avg_frame_rate:format=duration", L"-of", L"default", videoOutput}, cancel);
         const char* const presetFields[] = {"codec_name=h264", "codec_name=aac", "width=1920", "height=1080",
-                                            "avg_frame_rate=30/1", "sample_rate=48000", "channels=2", "duration=44."};
+                                            "avg_frame_rate=30/1", "sample_rate=48000", "channels=2"};
         for (const auto expected : presetFields) {
             if (info.find(expected) == std::string::npos) {
                 Error error{L"video-02 导出参数有误。 " + wide(info)};
                 throw error;
             }
         }
+        if (videoDetails.duration < 3.9 || videoDetails.duration > 4.2)
+            throw Error{L"video-02 导出时长与单片段样例不符。 " + wide(info)};
         runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", videoOutput, L"-f", L"null", L"-"}, cancel);
         MediaInfo quickDetails;
         const auto quickOutput = join(output.path, L"quick.mp4");
