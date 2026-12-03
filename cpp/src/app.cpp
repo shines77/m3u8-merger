@@ -710,13 +710,6 @@ private:
             return;
         }
         const auto restore = [&] { status(result.previousStatus, result.previousStatusKind); };
-        const auto& original = result.originalTools;
-        const bool existing = !original[0].empty() || !original[1].empty();
-        if (existing && MessageBox(L"搜索完成。是否要替换当前配置的 FFmpeg / FFprobe 文件？", L"替换媒体工具",
-                                  MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
-            restore();
-            return;
-        }
         size_t selected = 0;
         if (result.choices.size() > 1) {
             ToolSetsDialog dialog(this, result.choices);
@@ -724,26 +717,20 @@ private:
             selected = static_cast<size_t>(dialog.selected);
         }
         const auto& choice = result.choices[selected];
-        auto values = original;
-        const Text labels[] = {L"FFmpeg.exe", L"FFprobe.exe"};
-        for (size_t i = 0; i < values.size(); ++i) {
-            const auto& next = choice.tools[i];
-            if (next.empty() || samePath(original[i], next)) continue;
-            if (existing) {
-                const auto prompt = original[i].empty() ? L"是否要将 " + labels[i] + L" 设置为 “" + next + L"” ？" :
-                    L"是否要将 " + labels[i] + L" 由 “" + original[i] + L"” 替换为 “" + next + L"” ？";
-                if (MessageBox(prompt.c_str(), L"确认工具路径", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
-                    continue;
+        const auto& original = result.originalTools;
+        const auto& paths = choice.tools;
+        if ((!original[0].empty() || !original[1].empty()) &&
+            (!samePath(original[0], paths[0]) || !samePath(original[1], paths[1]))) {
+            const auto shown = [](const Text& path) { return path.empty() ? Text(L"未设置") : path; };
+            const auto prompt = L"是否要将 FFmpeg.exe 由 “" + shown(original[0]) + L"” 替换为 “" + shown(paths[0]) +
+                L"” ，\r\n并将 FFprobe.exe 由 “" + shown(original[1]) + L"” 替换为 “" + shown(paths[1]) + L"”？";
+            if (MessageBox(prompt.c_str(), L"确认工具路径", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+                restore();
+                return;
             }
-            values[i] = next;
         }
-        if (values == original && values != choice.tools) { restore(); return; }
-        begin(Task::ApplySearch, L"正在应用所选工具路径…", true, [values, choice](Result& applied, const Cancel& cancel) {
-            if (values == choice.tools) applied.toolSet = choice;
-            else {
-                applied.toolSet.tools = values;
-                applied.toolSet.inspect(cancel);
-            }
+        begin(Task::ApplySearch, L"正在应用所选工具路径…", true, [choice](Result& applied, const Cancel&) {
+            applied.toolSet = choice;
         });
     }
     void editSettings() {

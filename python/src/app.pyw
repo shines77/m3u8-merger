@@ -443,33 +443,20 @@ class MergerWindow:
         if not candidates:
             self.set_status("未找到可运行的 FFmpeg 或 FFprobe。")
             return
-        if original and not messagebox.askyesno(
-            "替换媒体工具", "搜索完成。是否要替换当前配置的 FFmpeg / FFprobe 文件？",
-            default=messagebox.NO, parent=self.root,
-        ):
-            self.set_status(*previous)
-            return
         choice = choose_tool_set(self.root, candidates) if len(candidates) > 1 else candidates[0]
         if choice is None:
             self.set_status(*previous)
             return
         paths, _, _ = choice
-        accepted = original.copy()
-        for name, label in zip(TOOL_NAMES, ("FFmpeg.exe", "FFprobe.exe")):
-            old, new = original.get(name), paths.get(name)
-            if not new or (old and Path(old) == Path(new)):
-                continue
-            if original:
-                prompt = (f"是否要将 {label} 由 “{old}” 替换为 “{new}” ？" if old else
-                          f"是否要将 {label} 设置为 “{new}” ？")
-                if not messagebox.askyesno("确认工具路径", prompt, default=messagebox.NO, parent=self.root):
-                    continue
-            accepted[name] = new
-        if accepted == original and accepted != paths:
-            self.set_status(*previous)
-            return
-        self.start_job("searched_tools", "正在应用所选工具路径…",
-                       lambda job: choice if paths == accepted else self.inspect_external_tools(accepted, job), animated=True)
+        if original and any(Path(original.get(name, "")) != Path(paths.get(name, "")) for name in TOOL_NAMES):
+            prompt = (
+                f"是否要将 FFmpeg.exe 由 “{original.get('ffmpeg', '未设置')}” 替换为 “{paths.get('ffmpeg', '未设置')}” ，\n"
+                f"并将 FFprobe.exe 由 “{original.get('ffprobe', '未设置')}” 替换为 “{paths.get('ffprobe', '未设置')}”？"
+            )
+            if not messagebox.askyesno("确认工具路径", prompt, default=messagebox.NO, parent=self.root):
+                self.set_status(*previous)
+                return
+        self.start_job("searched_tools", "正在应用所选工具路径…", lambda _: choice, animated=True)
 
     def path_field(self, form, row, caption, value, command, *, button_text="浏览…", show_tail=False):
         ttk.Label(form, text=caption + "：").grid(row=row, column=0, sticky="e", pady=7)
