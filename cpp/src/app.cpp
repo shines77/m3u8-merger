@@ -130,22 +130,82 @@ private:
     }
 };
 
-enum class Task { Startup, Tools, Search, Analyze, Export };
+struct ToolSet {
+    Tools tools{}, versions{};
+    HardwareEncoders hardware;
+    Text hardwareIssue;
+    void inspect(const Cancel& cancel) {
+        versions = toolVersions(tools, cancel);
+        hardware = detectHardwareEncoders(tools[0], cancel, &hardwareIssue);
+    }
+    Text hardwareLabel() const { return hardware.empty() ? L"不可用" : L"可用"; }
+};
+
+class ToolSetsDialog : public CDialog {
+public:
+    ToolSetsDialog(CWnd* owner, const std::vector<ToolSet>& choices) : CDialog(IDD_TOOL_SETS, owner), choices_(choices) {}
+    int selected = -1;
+protected:
+    BOOL OnInitDialog() override {
+        CDialog::OnInitDialog();
+        list_.SubclassDlgItem(IDC_TOOL_SET_LIST, this);
+        CClientDC dc(&list_);
+        const auto font = list_.GetFont();
+        const auto oldFont = font ? dc.SelectObject(font) : nullptr;
+        int width = 0;
+        for (const auto& choice : choices_) {
+            const auto label = L"FFmpeg " + choice.versions[0] + L"    FFprobe " + choice.versions[1] +
+                               L"    硬件编码：" + choice.hardwareLabel();
+            list_.AddString(label.c_str());
+            width = std::max(width, static_cast<int>(dc.GetTextExtent(label.c_str(), static_cast<int>(label.size())).cx));
+        }
+        if (oldFont) dc.SelectObject(oldFont);
+        list_.SetHorizontalExtent(width + 8);
+        list_.SetCurSel(0);
+        showDetails();
+        CenterWindow(GetParent());
+        list_.SetFocus();
+        return FALSE;
+    }
+    BOOL OnCommand(WPARAM command, LPARAM sender) override {
+        if (LOWORD(command) == IDC_TOOL_SET_LIST && HIWORD(command) == LBN_SELCHANGE) showDetails();
+        return CDialog::OnCommand(command, sender);
+    }
+    void OnOK() override {
+        selected = list_.GetCurSel();
+        if (selected != LB_ERR) CDialog::OnOK();
+    }
+private:
+    const std::vector<ToolSet>& choices_;
+    CListBox list_;
+
+    void showDetails() {
+        const auto index = list_.GetCurSel();
+        if (index == LB_ERR) return;
+        const auto& choice = choices_[index];
+        Text details = L"FFmpeg " + choice.versions[0] + L"：" + choice.tools[0] +
+            L"\r\nFFprobe " + choice.versions[1] + L"：" + choice.tools[1] +
+            L"\r\n硬件编码：" + choice.hardwareLabel();
+        for (const auto& codec : choice.hardware) details += L"  " + codec.second;
+        if (!choice.hardwareIssue.empty()) details += L"\r\n" + choice.hardwareIssue;
+        SetDlgItemText(IDC_TOOL_SET_DETAILS, details.c_str());
+    }
+};
+
+enum class Task { Startup, Tools, Search, ApplySearch, Analyze, Export };
 enum class StatusKind { Normal, Error, Export };
 struct Result {
     explicit Result(Task value) : task(value) {}
     Task task;
     bool cancelled = false;
-    Text error, output, hardwareIssue, analysisNotice;
+    Text error, output, analysisNotice, previousStatus;
+    StatusKind previousStatusKind = StatusKind::Normal;
     MediaInfo media;
     Segments segments;
-    Tools tools{}, versions{};
-    HardwareEncoders hardware;
+    ToolSet toolSet;
+    Tools originalTools{};
+    std::vector<ToolSet> choices;
     std::unique_ptr<Analysis> analysis;
-    void inspectTools(const Cancel& cancel) {
-        versions = toolVersions(tools, cancel);
-        hardware = detectHardwareEncoders(tools[0], cancel, &hardwareIssue);
-    }
 };
 using Work = std::function<void(Result&, const Cancel&)>;
 
@@ -359,8 +419,8 @@ protected:
     afx_msg LRESULT startup(WPARAM, LPARAM) {
         const auto configured = tools_;
         begin(Task::Startup, L"正在检查工具配置…", true, [configured](Result& result, const Cancel& cancel) {
-            result.tools = startupTools(configured, appDirectory(), cancel);
-            result.inspectTools(cancel);
+            result.toolSet.tools = startupTools(configured, appDirectory(), cancel);
+            result.toolSet.inspect(cancel);
         });
         return 0;
     }
@@ -391,6 +451,9 @@ private:
         if (result->cancelled) status(L"操作已取消。");
         else if (!result->error.empty()) {
             reportError(L"处理失败", result->error);
+        } else if (result->task == Task::Search) {
+            progress_.value(1000);
+            chooseSearchResult(*result);
         } else if (result->task == Task::Analyze) {
             analysis_ = std::move(result->analysis);
             showPrograms(result->analysisNotice);
@@ -402,9 +465,10 @@ private:
                 StatusKind::Export);
             progress_.value(1000);
         } else {
-            if (tools_ != result->tools) clearAnalysis();
-            tools_ = result->tools;
-            hardware_ = std::move(result->hardware);
+            const auto& toolSet = result->toolSet;
+            if (tools_ != toolSet.tools) clearAnalysis();
+            tools_ = toolSet.tools;
+            hardware_ = toolSet.hardware;
             if (hardware_.empty()) CheckDlgButton(IDC_HARDWARE, BST_UNCHECKED);
             changing_ = true;
             setPath(IDC_FFMPEG, tools_[0]);
@@ -412,14 +476,14 @@ private:
             changing_ = false;
             lastToolEdited_ = -1;
             saveSettings();
-            if (result->task == Task::Search) progress_.value(1000);
+            if (result->task == Task::ApplySearch) progress_.value(1000);
             if (readyTools()) {
                 const bool hasSource = isFile(pathValue(read(*this, IDC_SOURCE)));
                 Text message = L"FFmpeg 和 FFprobe 已就绪。";
                 if (!hasSource) message += L"请选择本地 M3U8 播放列表。";
-                message += L"\r\nFFmpeg 版本：" + result->versions[0] + L"    FFprobe 版本：" + result->versions[1];
-                if (hardware_.empty() && !result->hardwareIssue.empty()) message += L"\r\n" + result->hardwareIssue;
-                if (hasSource) analyze(result->task == Task::Search ? message : Text{});
+                message += L"\r\nFFmpeg 版本：" + toolSet.versions[0] + L"    FFprobe 版本：" + toolSet.versions[1];
+                if (hardware_.empty() && !toolSet.hardwareIssue.empty()) message += L"\r\n" + toolSet.hardwareIssue;
+                if (hasSource) analyze(result->task == Task::ApplySearch ? message : Text{});
                 else status(message);
             } else {
                 status(L"请输入缺少的工具路径，或使用「选择」和「搜索」。");
@@ -606,8 +670,8 @@ private:
         if (selected < 0) selected = changedTool(values);
         const auto current = tools_;
         begin(Task::Tools, L"正在验证工具路径…", true, [values, current, selected](Result& result, const Cancel& cancel) {
-            result.tools = validateTools(values, current, cancel, selected);
-            result.inspectTools(cancel);
+            result.toolSet.tools = validateTools(values, current, cancel, selected);
+            result.toolSet.inspect(cancel);
         });
     }
     void search() {
@@ -617,15 +681,69 @@ private:
         const auto values = enteredTools();
         const auto current = tools_;
         const int selected = changedTool(values);
-        begin(Task::Search, L"正在搜索 FFmpeg 工具…", true, [this, values, current, selected](Result& result, const Cancel& cancel) {
+        const auto previousStatus = read(*this, IDC_STATUS);
+        const auto previousKind = statusKind_;
+        begin(Task::Search, L"正在搜索 FFmpeg 工具…", true,
+            [this, values, current, selected, previousStatus, previousKind](Result& result, const Cancel& cancel) {
+            result.originalTools = values;
+            result.previousStatus = previousStatus;
+            result.previousStatusKind = previousKind;
             auto configured = values;
             if (values != current) {
                 try { configured = validateTools(values, current, cancel, selected); }
                 catch (const Error&) { /* Search can still recover from invalid manually entered paths. */ }
             }
-            result.tools = searchTools(configured, appDirectory(), cancel,
+            const auto pairs = searchToolSets(configured, appDirectory(), cancel,
                 [this](const Text& text) { postStatus(text); }, [](double) {});
-            result.inspectTools(cancel);
+            for (const auto& pair : pairs) {
+                postStatus(L"正在检测候选工具套件的版本和硬件编码支持…");
+                ToolSet choice;
+                choice.tools = pair;
+                choice.inspect(cancel);
+                result.choices.push_back(std::move(choice));
+            }
+        });
+    }
+    void chooseSearchResult(const Result& result) {
+        if (result.choices.empty()) {
+            status(L"未找到可运行的 FFmpeg 或 FFprobe。");
+            return;
+        }
+        const auto restore = [&] { status(result.previousStatus, result.previousStatusKind); };
+        const auto& original = result.originalTools;
+        const bool existing = !original[0].empty() || !original[1].empty();
+        if (existing && MessageBox(L"搜索完成。是否要替换当前配置的 FFmpeg / FFprobe 文件？", L"替换媒体工具",
+                                  MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) {
+            restore();
+            return;
+        }
+        size_t selected = 0;
+        if (result.choices.size() > 1) {
+            ToolSetsDialog dialog(this, result.choices);
+            if (dialog.DoModal() != IDOK) { restore(); return; }
+            selected = static_cast<size_t>(dialog.selected);
+        }
+        const auto& choice = result.choices[selected];
+        auto values = original;
+        const Text labels[] = {L"FFmpeg.exe", L"FFprobe.exe"};
+        for (size_t i = 0; i < values.size(); ++i) {
+            const auto& next = choice.tools[i];
+            if (next.empty() || samePath(original[i], next)) continue;
+            if (existing) {
+                const auto prompt = original[i].empty() ? L"是否要将 " + labels[i] + L" 设置为 “" + next + L"” ？" :
+                    L"是否要将 " + labels[i] + L" 由 “" + original[i] + L"” 替换为 “" + next + L"” ？";
+                if (MessageBox(prompt.c_str(), L"确认工具路径", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES)
+                    continue;
+            }
+            values[i] = next;
+        }
+        if (values == original && values != choice.tools) { restore(); return; }
+        begin(Task::ApplySearch, L"正在应用所选工具路径…", true, [values, choice](Result& applied, const Cancel& cancel) {
+            if (values == choice.tools) applied.toolSet = choice;
+            else {
+                applied.toolSet.tools = values;
+                applied.toolSet.inspect(cancel);
+            }
         });
     }
     void editSettings() {

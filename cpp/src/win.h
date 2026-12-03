@@ -21,6 +21,7 @@ Text parent(const Text&);
 Text filename(const Text&);
 Text stem(const Text&);
 Text fullPath(const Text&);
+Text fileTarget(const Text&);
 Text appDirectory();
 Text environment(const wchar_t*);
 bool isFile(const Text&);

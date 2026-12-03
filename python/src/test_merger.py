@@ -291,9 +291,11 @@ class ToolPairingTest(unittest.TestCase):
             root = Path(folder)
             (root / "bin").mkdir()
             (root / "paired" / "bin").mkdir(parents=True)
+            (root / "also-paired").mkdir()
             split = {"ffmpeg": str(root / "ffmpeg.exe"), "ffprobe": str(root / "bin" / "ffprobe.exe")}
             paired = {name: str(root / "paired" / "bin" / f"{name}.exe") for name in TOOL_NAMES}
-            for path in (*split.values(), *paired.values()):
+            also_paired = {name: str(root / "also-paired" / f"{name}.exe") for name in TOOL_NAMES}
+            for path in (*split.values(), *paired.values(), *also_paired.values()):
                 Path(path).touch()
             job = Job()
 
@@ -304,13 +306,15 @@ class ToolPairingTest(unittest.TestCase):
                 version = "8.0.1-essentials_build" if "paired" in path.parts else "9.0.1-full_build"
                 return f"{path.stem} version {version}\nconfiguration: example"
 
-            with patch("ffmpeg_tools.candidate_directories", return_value=[root, root / "paired"]), \
+            with patch("ffmpeg_tools.candidate_directories", return_value=[root, root / "paired", root / "also-paired"]), \
                     patch.object(job, "run", side_effect=versions):
                 result = search_installations(root, split, job, lambda *_: None)
-                self.assertEqual(result, paired)
-                self.assertEqual(tool_versions(result, job), dict.fromkeys(TOOL_NAMES, "8.0.1-essentials_build"))
+                self.assertEqual(result, [paired, also_paired])
+                self.assertEqual(tool_versions(result[0], job), dict.fromkeys(TOOL_NAMES, "8.0.1-essentials_build"))
                 Path(paired["ffprobe"]).write_text("invalid")
-                self.assertEqual(search_installations(root, split, job, lambda *_: None), split)
+                self.assertEqual(search_installations(root, split, job, lambda *_: None), [also_paired])
+                Path(also_paired["ffmpeg"]).write_text("invalid")
+                self.assertEqual(search_installations(root, split, job, lambda *_: None), [split])
 
     def test_either_new_tool_replaces_the_other_with_its_sibling(self):
         with TemporaryDirectory() as folder:

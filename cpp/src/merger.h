@@ -15,7 +15,7 @@ Text toolName(size_t index);
 Tools toolVersions(const Tools&, const Cancel&);
 Tools validateTools(const Tools& entered, const Tools& saved, const Cancel&, int selected = -1);
 Tools startupTools(const Tools& configured, const Text& folder, const Cancel&);
-Tools searchTools(Tools configured, const Text& folder, const Cancel&, const Status&, const Progress&);
+std::vector<Tools> searchToolSets(Tools configured, const Text& folder, const Cancel&, const Status&, const Progress&);
 
 struct Stream {
     int index = 0, width = 0, height = 0, channels = 0, sampleRate = 0;

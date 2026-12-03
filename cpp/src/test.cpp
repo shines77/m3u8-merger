@@ -14,7 +14,8 @@ int wmain(int argc, wchar_t** argv) {
         auto tools = startupTools({}, testedTools.empty() ? appDirectory() : testedTools, cancel);
         if (tools[0].empty() || tools[1].empty()) {
             if (!testedTools.empty()) throw Error{L"指定的测试工具目录未提供可运行的工具。"};
-            tools = searchTools(tools, appDirectory(), cancel, status, progress);
+            const auto choices = searchToolSets(tools, appDirectory(), cancel, status, progress);
+            if (!choices.empty()) tools = choices.front();
         }
         if (tools[0].empty() || tools[1].empty()) throw Error{L"测试需要 FFmpeg、FFprobe。"};
         Scratch output;

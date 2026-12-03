@@ -81,6 +81,18 @@ Text fullPath(const Text& path) {
     buffer.resize(length);
     return buffer;
 }
+Text fileTarget(const Text& path) {
+    Handle file(CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            nullptr, OPEN_EXISTING, 0, nullptr));
+    if (file.value == INVALID_HANDLE_VALUE) return path;
+    const auto size = GetFinalPathNameByHandleW(file.value, nullptr, 0, FILE_NAME_NORMALIZED);
+    if (!size) return path;
+    Text target(size, L'\0');
+    const auto length = GetFinalPathNameByHandleW(file.value, &target[0], size, FILE_NAME_NORMALIZED);
+    if (!length || length >= size) return path;
+    target.resize(length);
+    return target;
+}
 Text appDirectory() {
     Text buffer(32768, L'\0');
     const auto length = GetModuleFileNameW(nullptr, &buffer[0], static_cast<DWORD>(buffer.size()));

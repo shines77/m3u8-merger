@@ -134,13 +134,17 @@ def search_installations(app_dir, current, job, progress):
         except (MergeError, OSError):
             return None
 
+    def target(path):
+        try:
+            return Path(path).resolve(strict=True)
+        except (OSError, RuntimeError):
+            return Path(path)
+
     verified = {}
     for name, path in existing_tools(current).items():
         if runnable(name, Path(path)):
             verified[name] = path
     parents = [Path(path).parent for path in verified.values()]
-    if len(parents) == len(TOOL_NAMES) and parents[0] == parents[1]:
-        return verified
     folders = {}
     for directory in chain(parents, candidate_directories(app_dir)):
         job.check()
@@ -148,6 +152,8 @@ def search_installations(app_dir, current, job, progress):
             if folder.is_absolute() and folder.is_dir():
                 folders.setdefault(os.path.normcase(os.path.normpath(folder)), folder)
     fallback = verified.copy()
+    pairs = []
+    targets = set()
     for index, folder in enumerate(folders.values(), 1):
         job.check()
         progress(index, len(folders))
@@ -160,5 +166,8 @@ def search_installations(app_dir, current, job, progress):
                 pair[name] = tool
                 fallback.setdefault(name, tool)
         if len(pair) == len(TOOL_NAMES):
-            return pair
-    return fallback
+            key = tuple(target(pair[name]) for name in TOOL_NAMES)
+            if key not in targets:
+                targets.add(key)
+                pairs.append(pair)
+    return pairs or ([fallback] if fallback else [])

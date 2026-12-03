@@ -610,9 +610,9 @@ Tools startupTools(const Tools& configured, const Text& folder, const Cancel& ca
     }
     return result;
 }
-Tools searchTools(Tools configured, const Text& folder, const Cancel& cancel, const Status& status, const Progress& progress) {
+std::vector<Tools> searchToolSets(Tools configured, const Text& folder, const Cancel& cancel, const Status& status,
+                                  const Progress& progress) {
     for (size_t i = 0; i < configured.size(); ++i) configured[i] = tryTool(i, configured[i], cancel);
-    if (complete(configured) && samePath(parent(configured[0]), parent(configured[1]))) return configured;
     Args candidates;
     auto add = [&](const Text& value) { if (!value.empty()) candidates.push_back(value); };
     for (const auto& path : configured) if (!path.empty()) add(parent(path));
@@ -649,6 +649,8 @@ Tools searchTools(Tools configured, const Text& folder, const Cancel& cancel, co
         }
     }
     auto fallback = configured;
+    std::vector<Tools> pairs;
+    std::set<Tools> targets;
     for (size_t i = 0; i < locations.size(); ++i) {
         check(cancel);
         const auto& location = locations[i];
@@ -660,9 +662,13 @@ Tools searchTools(Tools configured, const Text& folder, const Cancel& cancel, co
             pair[tool] = samePath(configured[tool], path) ? configured[tool] : tryTool(tool, path, cancel);
             if (fallback[tool].empty()) fallback[tool] = pair[tool];
         }
-        if (complete(pair)) return pair;
+        if (complete(pair)) {
+            const Tools key{{lower(fileTarget(pair[0])), lower(fileTarget(pair[1]))}};
+            if (targets.insert(key).second) pairs.push_back(std::move(pair));
+        }
     }
-    return fallback;
+    if (pairs.empty() && (!fallback[0].empty() || !fallback[1].empty())) pairs.push_back(std::move(fallback));
+    return pairs;
 }
 
 bool Program::hasVideo() const {

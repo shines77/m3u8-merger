@@ -98,6 +98,82 @@ def program_label(program):
     return f'节目 {program["program_id"] + 1} · ' + " / ".join(tracks)
 
 
+def choose_tool_set(root, candidates):
+    window = tk.Toplevel(root)
+    window.withdraw()
+    window.title("选择 FFmpeg 工具套件")
+    window.transient(root)
+    window.minsize(640, 300)
+    panel = ttk.Frame(window, padding=10)
+    panel.pack(fill="both", expand=True)
+    panel.columnconfigure(0, weight=1)
+    panel.rowconfigure(0, weight=1)
+    panel.rowconfigure(1, weight=1)
+
+    columns = ("ffmpeg", "ffprobe", "hardware")
+    listing = ttk.Treeview(panel, columns=columns, show="headings", selectmode="browse", height=6)
+    listing.grid(row=0, column=0, sticky="nsew")
+    for name, caption, width in zip(columns, ("FFmpeg 版本", "FFprobe 版本", "硬件编码"), (244, 244, 90)):
+        listing.heading(name, text=caption, anchor="w")
+        listing.column(name, width=width, minwidth=width)
+    scroll = ttk.Scrollbar(panel, orient="vertical", command=listing.yview)
+    scroll.grid(row=0, column=1, sticky="ns")
+    listing.configure(yscrollcommand=scroll.set)
+    for index, (_, versions, (hardware, _)) in enumerate(candidates):
+        listing.insert("", "end", iid=str(index), values=(versions["ffmpeg"], versions["ffprobe"], "可用" if hardware else "不可用"))
+
+    details = tk.Text(panel, height=5, width=68, wrap="char", padx=5, pady=4, font="TkDefaultFont")
+    details.grid(row=1, column=0, sticky="nsew", pady=(8, 0))
+    detail_scroll = ttk.Scrollbar(panel, orient="vertical", command=details.yview)
+    detail_scroll.grid(row=1, column=1, sticky="ns", pady=(8, 0))
+    details.configure(yscrollcommand=detail_scroll.set)
+
+    def show_details(_=None):
+        selected = listing.selection()
+        if not selected:
+            return
+        paths, versions, (hardware, issue) = candidates[int(selected[0])]
+        encoders = "、".join(hardware.values())
+        lines = [f"FFmpeg {versions['ffmpeg']}：{paths['ffmpeg']}", f"FFprobe {versions['ffprobe']}：{paths['ffprobe']}",
+                 f"硬件编码：{encoders or '不可用'}"]
+        if issue:
+            lines.append(issue)
+        details.configure(state="normal")
+        details.delete("1.0", "end")
+        details.insert("1.0", "\n".join(lines))
+        details.configure(state="disabled")
+
+    chosen = None
+
+    def confirm(_=None):
+        nonlocal chosen
+        selected = listing.selection()
+        if selected:
+            chosen = candidates[int(selected[0])]
+            window.destroy()
+
+    footer = ttk.Frame(panel)
+    footer.grid(row=2, column=0, columnspan=2, sticky="e", pady=(10, 0))
+    ttk.Button(footer, text="确定", command=confirm).pack(side="left", padx=(0, 6))
+    ttk.Button(footer, text="取消", command=window.destroy).pack(side="left")
+    listing.selection_set("0")
+    listing.focus("0")
+    listing.bind("<<TreeviewSelect>>", show_details)
+    listing.bind("<Double-1>", confirm)
+    window.bind("<Return>", confirm)
+    window.bind("<Escape>", lambda _: window.destroy())
+    show_details()
+    window.update_idletasks()
+    x = max(0, root.winfo_rootx() + (root.winfo_width() - window.winfo_reqwidth()) // 2)
+    y = max(0, root.winfo_rooty() + (root.winfo_height() - window.winfo_reqheight()) // 2)
+    window.geometry(f"+{x}+{y}")
+    window.deiconify()
+    window.grab_set()
+    listing.focus_set()
+    root.wait_window(window)
+    return chosen
+
+
 class MergerWindow:
     def __init__(self, root, light=False):
         self.root = root
@@ -340,6 +416,7 @@ class MergerWindow:
         if approved:
             values = self.entered_tools()
             selected = self.changed_tool(values)
+            previous = (self.status.get(), self.status_label.cget("style"))
 
             def work(job):
                 current = values
@@ -348,14 +425,51 @@ class MergerWindow:
                         current = configure_tools(values, self.tools, job, selected)
                     except (MergeError, OSError):
                         pass  # Search can recover from invalid manually entered paths.
-                tools = search_installations(
+                choices = search_installations(
                     application_directory(), current, job,
                     lambda index, total: self.events.put(("search_progress", (index, total))),
                 )
-                return self.inspect_external_tools(tools, job)
-            self.start_job("searched_tools", "正在搜索 FFmpeg…", work, animated=True)
+                inspected = []
+                for index, tools in enumerate(choices, 1):
+                    self.events.put(("search_probe", (index, len(choices))))
+                    inspected.append(self.inspect_external_tools(tools, job))
+                return inspected, values, previous
+
+            self.start_job("search_results", "正在搜索 FFmpeg…", work, animated=True)
         elif len(self.tools) < len(TOOL_NAMES):
             self.set_status("请输入缺少的工具路径，或点击「选择」。")
+
+    def apply_search_result(self, candidates, original, previous):
+        if not candidates:
+            self.set_status("未找到可运行的 FFmpeg 或 FFprobe。")
+            return
+        if original and not messagebox.askyesno(
+            "替换媒体工具", "搜索完成。是否要替换当前配置的 FFmpeg / FFprobe 文件？",
+            default=messagebox.NO, parent=self.root,
+        ):
+            self.set_status(*previous)
+            return
+        choice = choose_tool_set(self.root, candidates) if len(candidates) > 1 else candidates[0]
+        if choice is None:
+            self.set_status(*previous)
+            return
+        paths, _, _ = choice
+        accepted = original.copy()
+        for name, label in zip(TOOL_NAMES, ("FFmpeg.exe", "FFprobe.exe")):
+            old, new = original.get(name), paths.get(name)
+            if not new or (old and Path(old) == Path(new)):
+                continue
+            if original:
+                prompt = (f"是否要将 {label} 由 “{old}” 替换为 “{new}” ？" if old else
+                          f"是否要将 {label} 设置为 “{new}” ？")
+                if not messagebox.askyesno("确认工具路径", prompt, default=messagebox.NO, parent=self.root):
+                    continue
+            accepted[name] = new
+        if accepted == original and accepted != paths:
+            self.set_status(*previous)
+            return
+        self.start_job("searched_tools", "正在应用所选工具路径…",
+                       lambda job: choice if paths == accepted else self.inspect_external_tools(accepted, job), animated=True)
 
     def path_field(self, form, row, caption, value, command, *, button_text="浏览…", show_tail=False):
         ttk.Label(form, text=caption + "：").grid(row=row, column=0, sticky="e", pady=7)
@@ -628,6 +742,11 @@ class MergerWindow:
                     index, total = value
                     self.set_status(f"正在搜索 FFmpeg · 正在检查 {index}/{total} 个目录")
                 continue
+            if event == "search_probe":
+                if not self.closing:
+                    index, total = value
+                    self.set_status(f"正在检测第 {index}/{total} 套工具的版本和硬件编码支持…")
+                continue
             if event == "analysis_progress":
                 self.update_progress(value)
                 continue
@@ -656,6 +775,9 @@ class MergerWindow:
             elif event == "hardware":
                 self.hardware, issue = value
                 self.set_status("请选择本地 M3U8 播放列表。" + (f"\n{issue}" if issue else ""))
+            elif event == "search_results":
+                self.update_progress(100)
+                self.apply_search_result(*value)
             elif event in {"tools", "startup_tools", "searched_tools"}:
                 value, versions, (self.hardware, issue) = value
                 if not self.hardware:
@@ -694,7 +816,7 @@ class MergerWindow:
             else:
                 self.report_error("处理失败", value)
             if self.job is None:
-                self.update_progress(100 if event in {"exported", "analyzed", "searched_tools"} else 0)
+                self.update_progress(100 if event in {"exported", "analyzed", "search_results", "searched_tools"} else 0)
             self.refresh_controls()
         self.poll_timer = self.root.after(80, self.poll)
 
