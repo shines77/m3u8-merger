@@ -31,6 +31,14 @@ def application_directory():
     return Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 
 
+def tool_ready_message(versions, issue, *, has_source=False):
+    message = "FFmpeg 和 FFprobe 已就绪。"
+    if not has_source:
+        message += "请选择本地 M3U8 播放列表。"
+    message += f"\nFFmpeg 版本：{versions['ffmpeg']}\nFFprobe 版本：{versions['ffprobe']}"
+    return message + (f"\n{issue}" if issue else "")
+
+
 def show_centered(root):
     if os.name == "nt":
         # Realize the decorated window without showing its initial position.
@@ -332,10 +340,11 @@ class MergerWindow:
         else:
             def work(job):
                 try:
-                    ffmpeg, _ = find_tools()
-                except MergeError:
-                    return {}, ""
-                return self.probe_hardware(ffmpeg, job)
+                    tools = dict(zip(TOOL_NAMES, find_tools()))
+                except MergeError as exc:
+                    return {}, {}, str(exc)
+                _, versions, (hardware, issue) = self.inspect_external_tools(tools, job)
+                return versions, hardware, issue
 
             self.start_job("hardware", "正在检查硬件编码支持…", work, animated=True)
 
@@ -760,8 +769,9 @@ class MergerWindow:
                 media = describe_media(**details, prefix="MP4 ")
                 self.set_status(f"已导出 “{self.last_export}”，合并了 {segments.describe()}，{media}", "Export.TLabel")
             elif event == "hardware":
-                self.hardware, issue = value
-                self.set_status("请选择本地 M3U8 播放列表。" + (f"\n{issue}" if issue else ""))
+                versions, self.hardware, issue = value
+                self.set_status(tool_ready_message(versions, issue) if versions else issue,
+                                "TLabel" if versions else "Error.TLabel")
             elif event == "search_results":
                 self.update_progress(100)
                 self.apply_search_result(*value)
@@ -788,12 +798,7 @@ class MergerWindow:
                         self.startup_prompt = self.root.after_idle(self.search_tools)
                 else:
                     has_source = Path(self.source.get().strip().strip('"')).is_file()
-                    message = "FFmpeg 和 FFprobe 已就绪。"
-                    if not has_source:
-                        message += "请选择本地 M3U8 播放列表。"
-                    message += f"\nFFmpeg 版本：{versions['ffmpeg']}    FFprobe 版本：{versions['ffprobe']}"
-                    if issue:
-                        message += f"\n{issue}"
+                    message = tool_ready_message(versions, issue, has_source=has_source)
                     if has_source:
                         self.analyze(message if event == "searched_tools" else "")
                     else:

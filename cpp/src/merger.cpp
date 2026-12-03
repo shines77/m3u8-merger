@@ -627,8 +627,16 @@ std::vector<Tools> searchToolSets(Tools configured, const Text& folder, const Ca
     add(join(winGet, L"Links"));
     for (const auto& package : directories(join(winGet, L"Packages\\*ffmpeg*")))
         for (const auto& version : directories(join(package, L"*"))) add(version);
+    if (!local.empty()) for (const auto& location : directories(join(local, L"ffmpeg*"))) add(location);
     for (const auto& base : {environment(L"ProgramFiles"), environment(L"ProgramW6432"), environment(L"ProgramFiles(x86)")}) {
-        if (!base.empty()) for (const auto& location : directories(join(base, L"*ffmpeg*"))) add(location);
+        if (base.empty()) continue;
+        for (const auto& location : directories(join(base, L"*ffmpeg*"))) add(location);
+        for (const auto& package : directories(join(base, L"WinGet\\Packages\\*ffmpeg*")))
+            for (const auto& version : directories(join(package, L"*"))) add(version);
+        const auto managedWinGet = join(base, L"Microsoft\\WinGet");
+        add(join(managedWinGet, L"Links"));
+        for (const auto& package : directories(join(managedWinGet, L"Packages\\*ffmpeg*")))
+            for (const auto& version : directories(join(package, L"*"))) add(version);
     }
     auto scoopRoot = scoop.empty() ? join(environment(L"USERPROFILE"), L"scoop") : scoop;
     for (const auto& package : directories(join(scoopRoot, L"apps\\ffmpeg*"))) add(join(package, L"current"));

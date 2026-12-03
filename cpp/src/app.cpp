@@ -481,7 +481,7 @@ private:
                 const bool hasSource = isFile(pathValue(read(*this, IDC_SOURCE)));
                 Text message = L"FFmpeg 和 FFprobe 已就绪。";
                 if (!hasSource) message += L"请选择本地 M3U8 播放列表。";
-                message += L"\r\nFFmpeg 版本：" + toolSet.versions[0] + L"    FFprobe 版本：" + toolSet.versions[1];
+                message += L"\r\nFFmpeg 版本：" + toolSet.versions[0] + L"\r\nFFprobe 版本：" + toolSet.versions[1];
                 if (hardware_.empty() && !toolSet.hardwareIssue.empty()) message += L"\r\n" + toolSet.hardwareIssue;
                 if (hasSource) analyze(result->task == Task::ApplySearch ? message : Text{});
                 else status(message);

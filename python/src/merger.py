@@ -176,17 +176,21 @@ class Playlist:
 
     def prepare(self, source, inherited=None, query="", ancestors=()):
         self.job.check()
-        if source in ancestors:
-            raise MergeError(f"播放列表存在循环引用：{source.name}")
+        if source in ancestors or len(ancestors) >= 64:
+            raise MergeError(f"播放列表存在循环引用或嵌套过深：{source.name}")
         inherited = inherited or {}
         cache_key = source, tuple(sorted(inherited.items())), query
         if cache_key in self.cache:
             return self.cache[cache_key]
         self.resources.add(source)
+        content = source.read_bytes()
         try:
-            lines = source.read_text(encoding="utf-8-sig").splitlines()
+            text = content.decode("utf-8-sig")
         except UnicodeDecodeError as exc:
-            raise MergeError(f"播放列表需要使用 UTF-8：{source.name}") from exc
+            if os.name != "nt":
+                raise MergeError(f"播放列表需要使用 UTF-8：{source.name}") from exc
+            text = content.removeprefix(b"\xef\xbb\xbf").decode("mbcs", errors="replace")
+        lines = text.splitlines()
         if not lines or lines[0].strip() != "#EXTM3U":
             raise MergeError(f"缺少 #EXTM3U 播放列表头：{source.name}")
         output = self.folder / f"{self.next_index}.m3u8"

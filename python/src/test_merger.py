@@ -1,6 +1,7 @@
 """Regression tests using generated media."""
 
 import json
+import os
 from pathlib import Path
 from random import Random
 import subprocess
@@ -8,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from ffmpeg_tools import TOOL_NAMES, configure_tools, search_installations, tool_versions
+from ffmpeg_tools import TOOL_NAMES, candidate_directories, configure_tools, search_installations, tool_versions
 from media_summary import describe_media, format_duration, format_size
 from merger import (Analysis, Job, MergeError, Playlist, detect_hardware_encoders, find_tools, preview_path,
                     publish_output, rate_windows, sample_media, sample_path)
@@ -66,6 +67,25 @@ class DiscontinuityTest(unittest.TestCase):
 
 
 class MediaSummaryTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows ANSI compatibility")
+    def test_legacy_windows_playlist_uses_the_local_code_page(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "clip.ts").write_bytes(b"clip")
+            source = root / "index.m3u8"
+            source.write_bytes(b"#EXTM3U\n#\xff\n#EXTINF:1,\nclip.ts\n#EXT-X-ENDLIST\n")
+            playlist = Playlist(root, Job())
+            prepared = playlist.prepare(source)
+            self.assertEqual(playlist.program_segments(prepared, 0).count, 1)
+
+    def test_rejects_playlists_nested_beyond_the_native_limit(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "index.m3u8"
+            playlist = Playlist(root, Job())
+            with self.assertRaisesRegex(MergeError, "嵌套过深"):
+                playlist.prepare(source, ancestors=tuple(root / f"level-{n}.m3u8" for n in range(64)))
+
     def test_long_playlist_preview_keeps_only_opening_segments(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -286,6 +306,21 @@ class TranscodeTest(unittest.TestCase):
 
 
 class ToolPairingTest(unittest.TestCase):
+    def test_search_includes_native_installation_roots(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            programs = root / "Programs"
+            x86 = root / "Programs x86" / "ToolSuite-ffmpeg"
+            machine = programs / "WinGet" / "Packages" / "Gyan.FFmpeg" / "ffmpeg-9.0.1"
+            scoop = root / "scoop" / "apps" / "ffmpeg" / "current"
+            chocolatey = root / "chocolatey" / "lib" / "ffmpeg" / "tools" / "ffmpeg-9.0.1"
+            for directory in (x86, machine, scoop, chocolatey):
+                directory.mkdir(parents=True)
+            with patch.dict(os.environ, {"ProgramW6432": str(programs), "ProgramFiles(x86)": str(x86.parent),
+                                         "SCOOP": str(root / "scoop"), "ChocolateyInstall": str(root / "chocolatey")}):
+                candidates = set(candidate_directories(root))
+            self.assertTrue({x86, machine, scoop, chocolatey}.issubset(candidates))
+
     def test_search_prefers_a_working_pair_over_split_tools(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)

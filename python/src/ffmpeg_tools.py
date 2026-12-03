@@ -110,19 +110,24 @@ def candidate_directories(app_dir):
         if entry.strip().strip('"'):
             yield Path(os.path.expandvars(entry.strip().strip('"')))
     local = os.environ.get("LOCALAPPDATA")
-    program_files = os.environ.get("ProgramFiles")
-    for base in filter(None, (local, program_files)):
-        root = Path(base)
+    if local:
+        winget = Path(local) / "Microsoft" / "WinGet"
+        yield winget / "Links"
+        yield from winget.glob("Packages/*ffmpeg*/*")
+        yield from Path(local).glob("ffmpeg*")
+    for variable in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+        if not os.environ.get(variable):
+            continue
+        root = Path(os.environ[variable])
+        yield from root.glob("*ffmpeg*")
+        yield from root.glob("WinGet/Packages/*ffmpeg*/*")
         winget = root / "Microsoft" / "WinGet"
         yield winget / "Links"
-        yield from winget.glob("Packages/*ffmpeg*/*/bin")
-        yield from root.glob("ffmpeg*")
-    if program_files:
-        yield from (Path(program_files) / "WinGet").glob("Packages/*ffmpeg*/*/bin")
+        yield from winget.glob("Packages/*ffmpeg*/*")
     scoop = Path(os.environ.get("SCOOP") or Path.home() / "scoop")
-    yield from scoop.glob("apps/ffmpeg*/current/bin")
+    yield from scoop.glob("apps/ffmpeg*/current")
     chocolatey = Path(os.environ.get("ChocolateyInstall") or Path(os.environ.get("ProgramData", "")) / "chocolatey")
-    yield from chocolatey.glob("lib/ffmpeg*/tools/*/bin")
+    yield from chocolatey.glob("lib/ffmpeg*/tools/*")
     if os.environ.get("SystemDrive"):
         yield Path(os.environ["SystemDrive"] + "\\") / "ffmpeg"
 
