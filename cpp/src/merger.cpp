@@ -411,6 +411,19 @@ Tools searchTools(Tools configured, const Text& folder, const Cancel& cancel, co
 bool Program::hasVideo() const {
     return std::any_of(streams.begin(), streams.end(), [](const Stream& track) { return track.kind == L"video"; });
 }
+bool Program::isH264Aac() const {
+    bool video = false, audio = false;
+    for (const auto& track : streams) {
+        if (track.kind == L"video") {
+            if (track.codec != L"h264") return false;
+            video = true;
+        } else if (track.kind == L"audio") {
+            if (track.codec != L"aac") return false;
+            audio = true;
+        }
+    }
+    return video && audio;
+}
 void Segments::addPlaylist(const Segments& other) {
     count += other.count;
     tsCount += other.tsCount;

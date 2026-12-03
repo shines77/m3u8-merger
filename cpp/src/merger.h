@@ -38,6 +38,7 @@ struct Program {
     std::vector<Stream> streams;
     Segments segments;
     bool hasVideo() const;
+    bool isH264Aac() const;
 };
 struct Settings {
     Text video, audio, fps;

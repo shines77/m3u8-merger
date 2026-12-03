@@ -57,7 +57,8 @@ class MergerWindow:
         self.source = tk.StringVar()
         self.destination = tk.StringVar()
         self.program = tk.StringVar()
-        self.mode = tk.StringVar(value=COPY_MODE)
+        self.mode = tk.StringVar(value=PRESET_MODE)
+        self.mode_overridden = False
         self.transcode_settings = TranscodeSettings()
         self.status = tk.StringVar(value="请选择本地 M3U8 播放列表。")
         self.warning = tk.StringVar()
@@ -96,7 +97,7 @@ class MergerWindow:
         self.scan_button.grid(row=0, column=3, padx=(6, 0))
         ttk.Label(form, text="画质与轨道：").grid(row=1, column=0, sticky="w", pady=7)
         self.program_box = ttk.Combobox(form, textvariable=self.program, state="disabled")
-        self.program_box.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(10, 0))
+        self.program_box.grid(row=1, column=1, sticky="ew", padx=(10, 6))
         ttk.Label(form, text="导出模式：").grid(row=2, column=0, sticky="w", pady=7)
         self.mode_box = ttk.Combobox(
             form, textvariable=self.mode, values=(COPY_MODE, PRESET_MODE, CUSTOM_MODE), state="readonly"
@@ -145,6 +146,7 @@ class MergerWindow:
         for field in self.tool_paths.values():
             field.trace_add("write", self.tool_path_changed)
         self.program_box.bind("<<ComboboxSelected>>", self.program_changed)
+        self.mode_box.bind("<<ComboboxSelected>>", self.mode_selected)
         self.source_entry.bind("<Return>", lambda _: self.analyze() if self.job is None else None)
         root.protocol("WM_DELETE_WINDOW", self.request_close)
         root.drop_target_register(DND_FILES)
@@ -295,7 +297,11 @@ class MergerWindow:
         chosen = settings_dialog(self.root, self.transcode_settings)
         if chosen is not None:
             self.transcode_settings = chosen
+            self.mode_overridden = True
             self.mode.set(CUSTOM_MODE)
+
+    def mode_selected(self, _):
+        self.mode_overridden = True
 
     def active_settings(self):
         return {PRESET_MODE: H264_AAC, CUSTOM_MODE: self.transcode_settings}.get(self.mode.get())
@@ -318,6 +324,11 @@ class MergerWindow:
             self.output_entry.xview_moveto(1.0)
 
     def source_changed(self, *_):
+        self.clear_analysis()
+        self.mode_overridden = False
+        self.mode.set(PRESET_MODE)
+
+    def clear_analysis(self):
         if self.analysis:
             self.analysis.close()
             self.analysis = None
@@ -332,8 +343,13 @@ class MergerWindow:
         selected = self.program_box.current()
         if not self.analysis or selected < 0:
             return
-        self.suggest_output()
         program = self.analysis.programs[selected]
+        if self.mode_overridden:
+            self.suggest_output()
+        else:
+            codecs = {(stream["codec_type"], stream.get("codec_name")) for stream in program["streams"]
+                      if stream["codec_type"] in {"video", "audio"}}
+            self.mode.set(COPY_MODE if codecs == {("video", "h264"), ("audio", "aac")} else PRESET_MODE)
         segments = program["segments"]
         media = describe_media(
             segments.duration or self.analysis.duration,
@@ -369,7 +385,7 @@ class MergerWindow:
         if not path.is_file():
             self.report_error("无法分析", "请选择存在的播放列表文件。")
             return
-        self.source_changed()
+        self.clear_analysis()
         self.suggest_output()
         tools = None
         if self.light:
@@ -494,7 +510,7 @@ class MergerWindow:
                 self.set_status(f"已导出 {self.last_export}，合并了 {segments.describe()}，{media}", "Export.TLabel")
             elif event in {"tools", "startup_tools"}:
                 if value != self.tools and self.analysis:
-                    self.source_changed()
+                    self.clear_analysis()
                 self.tools = value
                 for name in TOOL_NAMES:
                     self.tool_paths[name].set(value.get(name, ""))

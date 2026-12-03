@@ -165,7 +165,7 @@ protected:
         combo(*this, IDC_MODE).AddString(L"原样封装");
         combo(*this, IDC_MODE).AddString(L"转码为 H.264 / AAC");
         combo(*this, IDC_MODE).AddString(L"自定义转码参数");
-        combo(*this, IDC_MODE).SetCurSel(0);
+        combo(*this, IDC_MODE).SetCurSel(1);
         CRect modeBounds, buttonBounds;
         GetDlgItem(IDC_MODE)->GetWindowRect(&modeBounds);
         auto settingsButton = GetDlgItem(IDC_SETTINGS);
@@ -187,7 +187,11 @@ protected:
         const int notification = HIWORD(command);
         if (notification == EN_KILLFOCUS && (id == IDC_FFMPEG || id == IDC_FFPROBE || id == IDC_OUTPUT)) tail(id);
         if (!changing_ && !busy_ && notification == EN_CHANGE) {
-            if (id == IDC_SOURCE) clearAnalysis();
+            if (id == IDC_SOURCE) {
+                clearAnalysis();
+                modeOverridden_ = false;
+                combo(*this, IDC_MODE).SetCurSel(1);
+            }
             if (id == IDC_FFMPEG || id == IDC_FFPROBE) {
                 if (enteredTools() != tools_) status(L"按 Enter 应用工具路径，或点击「分析列表」。");
                 controls();
@@ -195,7 +199,10 @@ protected:
         }
         if (!busy_ && notification == CBN_SELCHANGE) {
             if (id == IDC_PROGRAM) showProgramDetails();
-            else if (id == IDC_MODE) suggest();
+            else if (id == IDC_MODE) {
+                modeOverridden_ = true;
+                suggest();
+            }
         }
         if (notification == BN_CLICKED) {
             try {
@@ -349,6 +356,7 @@ private:
     Cancel cancel_{false};
     StatusKind statusKind_ = StatusKind::Normal;
     bool busy_ = false, closing_ = false, changing_ = false, confirmingClose_ = false;
+    bool modeOverridden_ = false;
 
     void loadSettings() {
         if (!isFile(settingsFile_)) return;
@@ -497,6 +505,7 @@ private:
         SettingsDialog dialog(this, custom_);
         if (dialog.DoModal() == IDOK) {
             custom_ = dialog.result;
+            modeOverridden_ = true;
             combo(*this, IDC_MODE).SetCurSel(2);
             suggest();
         }
@@ -554,8 +563,9 @@ private:
     void showProgramDetails() {
         const auto selected = combo(*this, IDC_PROGRAM).GetCurSel();
         if (!analysis_ || selected < 0) return;
-        suggest();
         const auto& program = analysis_->programs[selected];
+        if (!modeOverridden_) combo(*this, IDC_MODE).SetCurSel(program.isH264Aac() ? 0 : 1);
+        suggest();
         const auto& segments = program.segments;
         status(L"分析完成，共 " + std::to_wstring(analysis_->programs.size()) + L" 个可选节目。\r\n节目 " +
             std::to_wstring(program.id + 1) + L"：一共 " + segments.describe() + L"，" +
