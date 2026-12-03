@@ -174,7 +174,7 @@ class TranscodeTest(unittest.TestCase):
         with patch.object(analysis, "measure_rates", side_effect=AssertionError("unexpected full scan")):
             options = analysis.encode_options(H264_AAC, streams, Job(), lambda _: None, quick=True)
             self.assertEqual(options, ["-c:v:0", "libx264", "-b:v:0", "1200000", "-fps_mode:v:0", "passthrough",
-                                       "-preset:v:0", "veryfast", "-pix_fmt:v:0", "yuv420p"])
+                                       "-preset:v:0", "veryfast", "-pix_fmt:v:0", "yuv420p", "-c:a:0", "copy"])
             options = analysis.encode_options(H264_AAC, streams, Job(), lambda _: None, quick=True,
                                               hardware={"h264": "h264_nvenc"})
             self.assertIn("h264_nvenc", options)
@@ -185,8 +185,7 @@ class TranscodeTest(unittest.TestCase):
         streams[0]["codec_name"] = "h264"
         streams[1]["codec_name"] = "mp2"
         options = analysis.encode_options(H264_AAC, streams, Job(), lambda _: None, quick=True)
-        self.assertIn("-c:a:0", options)
-        self.assertNotIn("-c:v:0", options)
+        self.assertEqual(options[:4], ["-c:v:0", "copy", "-c:a:0", "aac"])
 
     def test_concat_preset_copies_already_compatible_streams(self):
         try:
@@ -204,9 +203,14 @@ class TranscodeTest(unittest.TestCase):
             try:
                 statuses = []
                 output = root / "result.mp4"
-                with patch.object(analysis, "encode_options", side_effect=AssertionError("unexpected transcode")):
+                job = Job()
+                with patch.object(job, "run", wraps=job.run) as run:
                     _, details = analysis.fast_export_mp4(output, analysis.programs[0], H264_AAC, False,
-                                                          Job(), lambda _: None, statuses.append, inspect=True)
+                                                          job, lambda _: None, statuses.append, inspect=True)
+                command = next(call.args[0] for call in run.call_args_list if "-movflags" in call.args[0])
+                self.assertNotIn("-c", command)
+                self.assertEqual(command[command.index("-c:v:0") + 1], "copy")
+                self.assertEqual(command[command.index("-c:a:0") + 1], "copy")
                 self.assertIn("（TS concat）", statuses[-1])
                 self.assertAlmostEqual(details["duration"], 3.0, delta=0.2)
                 self.assertEqual([stream["codec_name"] for stream in details["streams"]], ["h264", "aac"])

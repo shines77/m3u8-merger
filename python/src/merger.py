@@ -633,11 +633,14 @@ class Analysis:
         track_indexes = defaultdict(int)
         for stream in streams:
             kind = stream["codec_type"]
+            if kind not in {"audio", "video"}:
+                continue
             index = track_indexes[kind]
             track_indexes[kind] += 1
-            if kind not in {"audio", "video"} or not settings.changes(stream):
-                continue
-            if quick and settings is H264_AAC and stream.get("codec_name") == ("h264" if kind == "video" else "aac"):
+            compatible = quick and settings is H264_AAC and stream.get("codec_name") == ("h264" if kind == "video" else "aac")
+            if settings is None or not settings.changes(stream) or compatible:
+                if quick:
+                    options += [f"-c:{kind[0]}:{index}", "copy"]
                 continue
             if self.encoders is None:
                 self.encoders = list_encoders(self.ffmpeg, job)
@@ -682,12 +685,13 @@ class Analysis:
         ]
         if settings is True:
             settings = H264_AAC
+        elif not settings:
+            settings = None
         if settings is H264_AAC:
             codecs = {(s["codec_type"], s.get("codec_name")) for s in streams if s["codec_type"] in {"video", "audio"}}
             if codecs == {("video", "h264"), ("audio", "aac")}:
                 settings = None
-        options = self.encode_options(settings, streams, job, status,
-                                      quick=quick, preset=preset, hardware=hardware) if settings else []
+        options = self.encode_options(settings, streams, job, status, quick=quick, preset=preset, hardware=hardware)
 
         def report_progress(line):
             if line.startswith("out_time_us="):
@@ -710,7 +714,9 @@ class Analysis:
                     selector = f"{kind[0]}:{indexes[kind]}" if joining else stream["index"]
                     indexes[kind] += 1
                     command += ["-map", f"0:{selector}"]
-                command += ["-c", "copy", "-c:s", "mov_text", *options]
+                if not quick:
+                    command += ["-c", "copy"]
+                command += ["-c:s", "mov_text", *options]
                 job.run([*command, "-movflags", "+faststart", str(temporary)], report_progress)
                 if not temporary.is_file() or not temporary.stat().st_size:
                     raise MergeError("未生成有效的 MP4 文件。")

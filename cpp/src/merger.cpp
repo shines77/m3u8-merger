@@ -866,8 +866,8 @@ std::map<int, long long> Analysis::measureRates(const Cancel& cancel, const Args
     return rates;
 }
 
-Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settings, const Cancel& cancel,
-                      const Status& status, const ExportOptions& strategy, bool quick) {
+Args Analysis::trackOptions(const std::vector<Stream>& streams, const Settings* requested, const Cancel& cancel,
+                            const Status& status, const ExportOptions& strategy, bool quick) {
     Args options;
     std::map<Text, int> indexes;
     static const std::map<Text, Args> candidates = {
@@ -875,6 +875,8 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
         {L"hevc", {L"libx265", L"hevc_mf"}}, {L"vp9", {L"libvpx-vp9"}}, {L"vp8", {L"libvpx"}},
         {L"mp3", {L"libmp3lame", L"libshine"}}, {L"opus", {L"libopus", L"opus"}}, {L"vorbis", {L"libvorbis", L"vorbis"}}
     };
+    const Settings original;
+    const auto& settings = requested ? *requested : original;
     for (const auto& stream : streams) {
         const bool video = stream.kind == L"video";
         if (!video && stream.kind != L"audio") continue;
@@ -882,9 +884,12 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
         const auto& selectedCodec = video ? settings.video : settings.audio;
         const auto codec = selectedCodec.empty() ? stream.codec : selectedCodec;
         const auto rate = video ? settings.videoRate : settings.audioRate;
-        if (quick && settings.h264AacPreset && codec == stream.codec) continue;
-        if (codec == stream.codec && !rate &&
-            (video ? settings.width == 0 && settings.fps.empty() : !settings.sampleRate && settings.channels == stream.channels)) continue;
+        const bool unchanged = !rate && (video ? settings.width == 0 && settings.fps.empty() :
+                                                !settings.sampleRate && settings.channels == stream.channels);
+        if (!requested || (codec == stream.codec && (unchanged || (quick && settings.h264AacPreset)))) {
+            if (quick) append(options, {L"-c" + selector, L"copy"});
+            continue;
+        }
         if (encoders_.empty()) encoders_ = listEncoders(tools_[0], cancel);
         const auto available = candidates.count(codec) ? candidates.at(codec) : Args{codec};
         const auto software = std::find_if(available.begin(), available.end(), [&](const Text& name) { return encoders_.count(name) != 0; });
@@ -965,7 +970,7 @@ Text Analysis::writeMp4(const Text& output, size_t program, const Settings* sett
         std::all_of(streams.begin(), streams.end(), [](const Stream& track) {
             return track.kind == L"video" ? track.codec == L"h264" : track.kind != L"audio" || track.codec == L"aac";
         });
-    const auto options = settings && !compatiblePreset ? encode(streams, *settings, cancel, status, strategy, quick) : Args{};
+    const auto options = trackOptions(streams, compatiblePreset ? nullptr : settings, cancel, status, strategy, quick);
     Scratch temporary(parent(destination));
     const auto file = join(temporary.path, L"export.mp4");
     const auto segmentDuration = programs.at(program).segments.duration;
@@ -980,7 +985,8 @@ Text Analysis::writeMp4(const Text& output, size_t program, const Settings* sett
                                            std::to_wstring(track.index);
             append(command, {L"-map", L"0:" + selector});
         }
-        append(command, {L"-c", L"copy", L"-c:s", L"mov_text"});
+        if (!quick) append(command, {L"-c", L"copy"});
+        append(command, {L"-c:s", L"mov_text"});
         append(command, options);
         append(command, {L"-movflags", L"+faststart", file});
         runProcess(command, cancel, [&](const std::string& line) {

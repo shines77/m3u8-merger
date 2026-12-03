@@ -131,6 +131,33 @@ int wmain(int argc, wchar_t** argv) {
             tsDetails.streams[1].codec != L"aac" || tsDetails.streams[1].channels != 1)
             throw Error{L"快速导出未正确使用 concat 单独转码视频并保留单声道 AAC。 " + quickRoute};
         runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", tsOutput, L"-f", L"null", L"-"}, cancel);
+        const auto packetHashes = [&](const Text& path, const Text& track) {
+            return runProcess({tools[1], L"-v", L"error", L"-select_streams", track, L"-show_packets",
+                L"-show_entries", L"packet=data_hash", L"-show_data_hash", L"sha256", L"-of", L"csv=p=0", path}, cancel);
+        };
+        const auto copiedAudio = join(output.path, L"source-audio.mp4");
+        ts.exportMp4(copiedAudio, 0, nullptr, Collision::Exclusive, cancel, status, progress);
+        const auto audioHashes = packetHashes(copiedAudio, L"a:0");
+        if (audioHashes.empty() || audioHashes != packetHashes(tsOutput, L"a:0"))
+            throw Error{L"快速导出转码视频时改变了应直接复制的 AAC 音频包。"};
+
+        const auto h264Source = join(output.path, L"h264-mp2.m3u8");
+        runProcess({tools[0], L"-v", L"error", L"-f", L"lavfi", L"-i", L"testsrc2=size=96x64:rate=10",
+                    L"-f", L"lavfi", L"-i", L"sine=frequency=500:sample_rate=48000", L"-t", L"3",
+                    L"-c:v", L"libx264", L"-g", L"10", L"-c:a", L"mp2", L"-f", L"hls", L"-hls_time", L"1", h264Source}, cancel);
+        Analysis h264(h264Source, tools, cancel);
+        const auto copiedVideo = join(output.path, L"source-video.mp4");
+        h264.exportMp4(copiedVideo, 0, nullptr, Collision::Exclusive, cancel, status, progress);
+        const auto newAudio = join(output.path, L"converted-audio.mp4");
+        MediaInfo newAudioDetails;
+        h264.fastExportMp4(newAudio, 0, &preset, Collision::Exclusive, cancel, status, progress, &newAudioDetails);
+        const auto videoHashes = packetHashes(copiedVideo, L"v:0");
+        if (videoHashes.empty() || videoHashes != packetHashes(newAudio, L"v:0") ||
+            newAudioDetails.streams.size() != 2 || newAudioDetails.streams[1].codec != L"aac")
+            throw Error{L"快速导出转码音频时改变了应直接复制的 H.264 视频包。"};
+        // Decode on the MP4 time base without rounding fragment boundaries to whole frame intervals.
+        runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", newAudio, L"-fps_mode", L"passthrough",
+                    L"-enc_time_base", L"demux", L"-f", L"null", L"-"}, cancel);
         std::cout << (sizeof(void*) == 8 ? "x64" : "x86")
                   << ": AAC remux, numbered output, preset/custom transcode and decode verified.\n"
                   << info << '\n' << customInfo << '\n';

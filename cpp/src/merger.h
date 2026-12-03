@@ -73,7 +73,7 @@ private:
     std::map<int, long long> rates_;
     std::set<Text> encoders_;
     std::map<int, long long> measureRates(const Cancel&, const Args& input, double limit = 0);
-    Args encode(const std::vector<Stream>&, const Settings&, const Cancel&, const Status&, const ExportOptions&, bool quick);
+    Args trackOptions(const std::vector<Stream>&, const Settings*, const Cancel&, const Status&, const ExportOptions&, bool quick);
     Text writeMp4(const Text&, size_t, const Settings*, Collision, const Cancel&, const Status&, const Progress&,
                   MediaInfo*, const ExportOptions&, bool quick, const Text& concat = {});
 };
