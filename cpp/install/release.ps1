@@ -32,6 +32,7 @@ foreach ($file in @($appExe, (Join-Path $bin 'ffmpeg.exe'), (Join-Path $bin 'ffp
     Assert-X64Executable $file
 }
 $project = Split-Path -Parent $PSScriptRoot
+$appLicense = (Resolve-Path -LiteralPath (Join-Path $project '../LICENSE')).Path
 $dist = Join-Path $project 'dist'
 $work = Join-Path $project ('.build/release-' + [Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($dist) | Out-Null
@@ -48,7 +49,7 @@ Copy-Item -LiteralPath $appExe -Destination $stagedExe
 $installer = Join-Path $PSScriptRoot 'setup.iss'
 $buildArgs = @(
     "/DAppVersion=$Version", "/DAppExe=$stagedExe", "/DFFmpegBin=$bin", "/DFFmpegLicense=$license",
-    "/DFFmpegNotice=$notice", "/DDistribution=$dist", $installer
+    "/DFFmpegNotice=$notice", "/DAppLicense=$appLicense", "/DDistribution=$dist", $installer
 )
 & $compiler @buildArgs
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }

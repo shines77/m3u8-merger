@@ -20,14 +20,19 @@ def main():
     source = Path(__file__).resolve().parent
     root = source.parent
     icon = source / "res" / "app.ico"
+    license_file = root.parent / "LICENSE"
     work = root / ".build"
     work.mkdir(exist_ok=True)
     command = [
         sys.executable, "-m", "PyInstaller", "--onefile", "--windowed", "--noupx",
         "--icon", str(icon), "--add-data", f"{icon}:res", "--collect-data", "tkinterdnd2",
+        "--copy-metadata", "tkinterdnd2", "--add-data", f"{license_file}:licenses",
         "--name", "M3U8Merger-Lite" if args.light else "M3U8Merger", "--distpath", str(root / "dist"),
         "--workpath", str(work / "pyinstaller"), "--specpath", str(work),
     ]
+    python_license = Path(sys.base_prefix) / "LICENSE.txt"
+    if python_license.is_file():
+        command.extend(["--add-data", f"{python_license}:licenses/python"])
     if args.light:
         marker = work / "external-ffmpeg"
         marker.write_text("External FFmpeg build\n", encoding="utf-8")

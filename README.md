@@ -5,6 +5,7 @@
 - [C++ 版](#c-版) · [C++ 版 README](cpp/README.md)
 - [Python 版](#python-版) · [Python 版 README](python/README.md)
 - [导出和格式支持](#导出和格式支持)
+- [开源协议与项目地址](#开源协议与项目地址)
 
 ## C++ 版
 
@@ -13,7 +14,7 @@
 ### 发行与运行
 
 - 便携版为 `cpp/dist/M3U8Merger-Portable-x86.exe` 和 `cpp/dist/M3U8Merger-Portable-x64.exe`。窗口标题会标明语言和位数。32 位 Windows 使用 x86 应用和 x86 工具。64 位 Windows 可以运行两个便携版，并调用系统支持的任一位数的 FFmpeg 和 FFprobe。 [Windows 跨位数进程调用](https://learn.microsoft.com/en-us/windows/win32/winprog64/interprocess-communication)
-- 全用户安装版计划发行 `cpp/dist/M3U8Merger-Setup-x64.exe`。它使用同一个 x64 便携应用 EXE，并把 x64 FFmpeg 和 FFprobe 放在应用旁边。安装时通过 UAC 请求管理员权限，安装到 64 位 Program Files，并建立全用户开始菜单入口。应用以普通用户权限运行。
+- 全用户安装版为 `cpp/dist/M3U8Merger-Setup-x64.exe`。它使用同一个 x64 便携应用 EXE，并把 x64 FFmpeg 和 FFprobe 放在应用旁边。安装时通过 UAC 请求管理员权限，安装到 64 位 Program Files，并建立全用户开始菜单入口。应用以普通用户权限运行。
 
 可把两个工具放到 EXE 旁边，或在界面分别配置。启动时先验证保存的路径，某项不可用时验证 EXE 同目录的同名工具，并自动填入和保存可用路径。也可直接编辑完整路径后按 Enter 应用。工具配置和上次浏览目录位于当前用户的 `%LOCALAPPDATA%\M3U8MergerCpp`。
 
@@ -35,13 +36,14 @@ ctest --test-dir cpp/build/x64 -C Release --output-on-failure
 New-Item -ItemType Directory -Force cpp/dist | Out-Null
 Copy-Item cpp/build/x86/Release/M3U8Merger.exe cpp/dist/M3U8Merger-Portable-x86.exe
 Copy-Item cpp/build/x64/Release/M3U8Merger.exe cpp/dist/M3U8Merger-Portable-x64.exe
+Copy-Item LICENSE cpp/dist/LICENSE.txt
 ```
 
 使用 Visual Studio 2015 时，把生成器换为 `Visual Studio 14 2015`，并使用新的构建目录。测试用 `samples/video-01` 核验 AAC 源轨与递增保存，用 `samples/video-02` 核验 1080p H.264 / AAC 预设和 MPEG4 / MP3 自定义转码，并完整解码输出。测试文件写入临时目录。
 
 ### 构建全用户安装包
 
-原 Win32 安装包由 Inno Setup 6.7.4 构建。现在的 [安装脚本](cpp/install/) 需要 Inno Setup 7 或更新版本以生成原生 x64 安装程序。当前阶段发布便携版，安装版待功能稳定后打包。 [Inno Setup 的 64 位安装说明](https://jrsoftware.org/inno-setup/documentation/topic_64bit.htm)
+[安装脚本](cpp/install/) 使用 Inno Setup 7 或更新版本生成原生 x64 安装程序，原 Win32 安装包由 Inno Setup 6.7.4 构建。 [Inno Setup 的 64 位安装说明](https://jrsoftware.org/inno-setup/documentation/topic_64bit.htm)
 
 发行安装版时，准备 x64 静态构建的 `ffmpeg.exe` 和 `ffprobe.exe`、该构建的许可证及对应源码地址。脚本检查应用和两个工具的 PE 架构均为 x64。
 
@@ -101,7 +103,7 @@ python python/src/build_windows.py --light
 5. 确认路径后点击「导出 MP4」。默认文件名按所选视频编码更新，如 `index-h264.mp4`。保留原编码或导出纯音频时默认使用 `index.mp4`。遇到同名文件时默认按 `index-001.mp4`、`index-002.mp4` 的顺序另存，也可覆盖或取消。取消或处理失败时会保留已有文件。
 6. 导出成功后，用「播放 MP4」在 Windows 默认播放器中打开文件，或点击输出文件栏的「打开文件夹」，用资源管理器查看输出目录。
 
-搜索工具、分析和导出等任务运行中，底部的「关闭窗口」按钮不可用。点击标题栏关闭按钮会提示确认，默认继续任务。进度条下方的信息自动换行，C++ 可滚动查看较长的信息。错误使用红色，导出使用蓝色。
+搜索工具、分析和导出等任务运行中，底部的「关闭窗口」按钮不可用。点击标题栏关闭按钮会提示确认，默认继续任务。进度条下方的信息自动换行，C++ 信息区可显示六行并支持滚动。错误使用红色，导出使用蓝色。
 
 切换节目可查看各自的片段数、总时长、媒体片段大小和轨道参数。字节范围按实际范围长度计入，播放列表、密钥和独立初始化段不计入片段大小。导出后显示实际生成的 MP4 参数及文件大小。不足一分钟的时长以秒显示，有分钟或小时则显示为 `MM:SS` 或 `HH:MM:SS`。
 
@@ -115,3 +117,10 @@ python python/src/build_windows.py --light
 - 两个本地样例均以各自的 `index.m3u8` 为入口。使用 FFmpeg 9.0.1 验证了 `samples/video-01` 的 AAC 音频 MP4（约 68.5 秒）和 `samples/video-02` 的 1080p AV1 视频及 AAC 音频 MP4（约 44 秒）。
 
 格式参考 [RFC 8216](https://datatracker.ietf.org/doc/html/rfc8216) 和 [FFmpeg HLS 解复用器文档](https://ffmpeg.org/ffmpeg-formats.html#hls-1)。
+
+## 开源协议与项目地址
+
+项目采用 [MIT License](LICENSE)。发行包中的第三方组件继续适用各自的许可证。附带 FFmpeg 的版本同时提供对应的许可证和源码信息。
+
+- [GitHub 仓库](https://github.com/shines77/m3u8-merger)
+- [Gitee 仓库](https://gitee.com/shines77/m3u8-merger)

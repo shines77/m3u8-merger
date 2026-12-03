@@ -60,3 +60,10 @@ python python/src/build_windows.py --light
 - 已用 FFmpeg 9.0.1 验证 `samples/video-01/index.m3u8` 导出 AAC 音频 MP4，约 68.5 秒。`samples/video-02/index.m3u8` 导出 1080p AV1 视频和 AAC 音频 MP4，约 44 秒。
 
 格式参考 [RFC 8216](https://datatracker.ietf.org/doc/html/rfc8216) 和 [FFmpeg HLS 解复用器文档](https://ffmpeg.org/ffmpeg-formats.html#hls-1)。
+
+## 开源协议与项目地址
+
+项目采用 [MIT License](../LICENSE)。两个 EXE 均附带项目许可证。完整版还附带 FFmpeg 构建的许可证及对应源码信息。
+
+- [GitHub 仓库](https://github.com/shines77/m3u8-merger)
+- [Gitee 仓库](https://gitee.com/shines77/m3u8-merger)

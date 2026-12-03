@@ -40,3 +40,10 @@
 ## 源码与资源目录
 
 - 两版源码分别位于 `python/src/` 和 `cpp/src/`，资源位于各自的 `src/res/`。Python 首次从批处理启动时，将运行依赖装入项目本地 `python/.venv/`。
+
+## 当前发行与授权约定
+
+- Python Windows 发行提供 x64 完整版和轻量版，统一由 `python/src/build_windows.py` 调用 PyInstaller 构建。完整版附带 FFmpeg 和 FFprobe，轻量版使用外部工具。
+- C++ 发行提供 x86、x64 便携版和 x64 全用户安装版。安装版使用 Inno Setup 7，复用 x64 便携应用并附带独立的 x64 FFmpeg 和 FFprobe。本节取代前文仅构建 x86 和暂缓打包的约定。
+- 项目以根目录的 MIT License 开源。打包时随附项目许可证，并保留第三方组件的许可证和对应源码信息。项目地址为 GitHub 和 Gitee 的 `shines77/m3u8-merger`。
+- 根目录 README 汇总两版运行、构建和发行方式，先介绍 C++，再介绍 Python。两版各自保留 README。

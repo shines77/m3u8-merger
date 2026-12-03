@@ -26,6 +26,7 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "M3U8Merger.exe"; Flags: ignoreversion
 Source: "{#FFmpegBin}\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FFmpegBin}\ffprobe.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#AppLicense}"; DestDir: "{app}\licenses"; DestName: "M3U8Merger-LICENSE.txt"; Flags: ignoreversion
 Source: "{#FFmpegLicense}"; DestDir: "{app}\licenses"; DestName: "FFmpeg-LICENSE.txt"; Flags: ignoreversion
 Source: "{#FFmpegNotice}"; DestDir: "{app}\licenses"; DestName: "FFmpeg-source.txt"; Flags: ignoreversion
 

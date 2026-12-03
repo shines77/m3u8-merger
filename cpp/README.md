@@ -7,7 +7,7 @@ Windows 桌面应用，提供 x86 和 x64 两种架构，使用 C++11、静态 M
 ## 发行版本
 
 - 便携版提供 `dist/M3U8Merger-Portable-x86.exe` 与 `dist/M3U8Merger-Portable-x64.exe`，窗口标题会标明位数。32 位 Windows 使用 x86 应用和 x86 工具。64 位 Windows 可运行两个便携版，并调用系统支持的任一位数的 FFmpeg 和 FFprobe。把两个工具放到应用同一目录，或者在界面分别配置。 [Windows 跨位数进程调用](https://learn.microsoft.com/en-us/windows/win32/winprog64/interprocess-communication)
-- 全用户安装版计划发行 `dist/M3U8Merger-Setup-x64.exe`。它使用同一个 x64 应用 EXE，附带 x64 FFmpeg 和 FFprobe。安装时通过 UAC 请求管理员权限，安装到 64 位 Program Files，并建立全用户开始菜单入口。应用以普通用户权限运行。
+- 全用户安装版为 `dist/M3U8Merger-Setup-x64.exe`。它使用同一个 x64 应用 EXE，附带 x64 FFmpeg 和 FFprobe。安装时通过 UAC 请求管理员权限，安装到 64 位 Program Files，并建立全用户开始菜单入口。应用以普通用户权限运行。
 
 启动时优先验证保存的工具路径。某项不可用时自动验证 EXE 旁边的同名文件，自动填写并保存可用路径。两项均可直接编辑后按 Enter 应用。配置和上次浏览目录保存在当前用户的 `%LOCALAPPDATA%\M3U8MergerCpp`。
 
@@ -29,6 +29,7 @@ ctest --test-dir cpp/build/x64 -C Release --output-on-failure
 New-Item -ItemType Directory -Force cpp/dist | Out-Null
 Copy-Item cpp/build/x86/Release/M3U8Merger.exe cpp/dist/M3U8Merger-Portable-x86.exe
 Copy-Item cpp/build/x64/Release/M3U8Merger.exe cpp/dist/M3U8Merger-Portable-x64.exe
+Copy-Item LICENSE cpp/dist/LICENSE.txt
 ```
 
 使用 VS 2015 时，把生成器换为 `Visual Studio 14 2015`，并使用新的构建目录。
@@ -37,7 +38,7 @@ Copy-Item cpp/build/x64/Release/M3U8Merger.exe cpp/dist/M3U8Merger-Portable-x64.
 
 ## 构建安装包
 
-安装打包工具是 **Inno Setup**。原 Win32 安装包使用 6.7.4 构建。新的脚本集中在 `cpp/install/`，需要 Inno Setup 7 或更新版本，以生成原生 x64 安装程序。本轮只构建便携版。 [Inno Setup 的 64 位安装说明](https://jrsoftware.org/inno-setup/documentation/topic_64bit.htm)
+安装打包工具是 **Inno Setup**。原 Win32 安装包使用 6.7.4 构建。新的脚本集中在 `cpp/install/`，需要 Inno Setup 7 或更新版本，以生成原生 x64 安装程序。 [Inno Setup 的 64 位安装说明](https://jrsoftware.org/inno-setup/documentation/topic_64bit.htm)
 
 发行安装版时，准备 x64 静态构建的 `ffmpeg.exe` 与 `ffprobe.exe`、该构建的许可证和对应源码地址。脚本要求应用和两个工具的 PE 架构均为 x64。
 
@@ -57,8 +58,15 @@ $release = @{
 
 默认使用「转码为 H.264 / AAC」。当前节目同时含有视频和音频，且视频轨均为 H.264、音频轨均为 AAC 时，默认切换为「原样封装」。手动选择的导出模式对当前播放列表继续有效。
 
-搜索工具、分析和导出等任务运行中，底部的「关闭窗口」按钮不可用。点击右上角关闭按钮会提示确认，默认继续任务。进度条下方的信息自动换行，较长的内容可滚动查看。错误使用红色，导出使用蓝色。
+搜索工具、分析和导出等任务运行中，底部的「关闭窗口」按钮不可用。点击右上角关闭按钮会提示确认，默认继续任务。进度条下方的信息自动换行，信息区可显示六行，较长的内容可滚动查看。错误使用红色，导出使用蓝色。
 
 分析时可切换节目查看各自的片段数、总时长、媒体片段大小及轨道参数。字节范围按范围长度计入，播放列表、密钥和独立初始化段不计入媒体片段大小。导出后显示实际生成的 MP4 参数及文件大小。不到一分钟的时长以秒显示，有分钟或小时则显示为 `MM:SS` 或 `HH:MM:SS`。
 
 支持本地 MPEG-TS、分片 MP4、初始化段、字节范围、独立音轨和本地密钥的 AES-128。具体编解码支持由外部工具决定。未结束的本地列表导出已有的完整片段。DRM、远程素材和缺片列表需要先取得完整的离线素材。
+
+## 开源协议与项目地址
+
+项目采用 [MIT License](../LICENSE)。安装包在 `licenses/` 中附带项目许可证、FFmpeg 许可证及对应源码信息。
+
+- [GitHub 仓库](https://github.com/shines77/m3u8-merger)
+- [Gitee 仓库](https://gitee.com/shines77/m3u8-merger)
