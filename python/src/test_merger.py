@@ -9,9 +9,9 @@ import unittest
 from unittest.mock import patch
 
 from media_summary import describe_media, format_duration, format_size
-from merger import (Analysis, Job, MergeError, Playlist, find_tools, preview_path,
+from merger import (Analysis, Job, MergeError, Playlist, detect_hardware_encoders, find_tools, preview_path,
                     publish_output, rate_windows, sample_media, sample_path)
-from transcode import TranscodeSettings
+from transcode import H264_AAC, TranscodeSettings
 
 
 class DiscontinuityTest(unittest.TestCase):
@@ -41,7 +41,11 @@ class DiscontinuityTest(unittest.TestCase):
                 self.assertEqual(program["segments"].size, sum((root / name).stat().st_size for name in ("first.ts", "second.ts")))
                 exported, details = analysis.export(output, program, False, False, Job(), lambda _: None, inspect=True)
                 self.assertEqual(details["size"], exported.stat().st_size)
+                self.assertNotEqual(details["size"], program["segments"].size)
+                self.assertAlmostEqual(details["duration"], 4.0, places=1)
+                self.assertGreaterEqual(details["elapsed"], 0)
                 self.assertIn("视频格式：MPEG2VIDEO，分辨率：96×64，帧率：10", describe_media(**details))
+                self.assertIn("，导出用时：", describe_media(**details))
                 self.assertNotIn("音频格式", describe_media(**details))
             finally:
                 analysis.close()
@@ -155,6 +159,29 @@ class MediaSummaryTest(unittest.TestCase):
 
 
 class TranscodeTest(unittest.TestCase):
+    def test_fast_preset_reuses_analysis_and_copies_compatible_audio(self):
+        analysis = Analysis.__new__(Analysis)
+        analysis.encoders = {"libx264"}
+        analysis.sampled_rates = {0: 1_200_000}
+        analysis.source_rates = None
+        streams = [{"codec_type": "video", "codec_name": "av1", "index": 0},
+                   {"codec_type": "audio", "codec_name": "aac", "channels": 2, "index": 1}]
+        with patch.object(analysis, "measure_rates", side_effect=AssertionError("unexpected full scan")):
+            options = analysis.encode_options(H264_AAC, streams, Job(), lambda _: None, quick=True)
+            self.assertEqual(options, ["-c:v:0", "libx264", "-b:v:0", "1200000", "-fps_mode:v:0", "passthrough",
+                                       "-preset:v:0", "veryfast", "-pix_fmt:v:0", "yuv420p"])
+            options = analysis.encode_options(H264_AAC, streams, Job(), lambda _: None, quick=True,
+                                              hardware={"h264": "h264_nvenc"})
+            self.assertIn("h264_nvenc", options)
+            self.assertIn("p2", options)
+            self.assertIn("nv12", options)
+
+    def test_listed_hardware_requires_a_working_encode(self):
+        job = Job()
+        advertised = " V..... h264_nvenc NVIDIA\n V..... h264_qsv Intel\n V..... hevc_nvenc NVIDIA"
+        with patch.object(job, "run", side_effect=[advertised, MergeError("no device"), "", MergeError("no device")]):
+            self.assertEqual(detect_hardware_encoders("ffmpeg", job), {"h264": "h264_qsv"})
+
     def test_av1_encoder_banner_does_not_abort_export(self):
         try:
             ffmpeg, ffprobe = find_tools()

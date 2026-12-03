@@ -82,6 +82,21 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", videoOutput, L"-f", L"null", L"-"}, cancel);
+        ExportOptions quick;
+        quick.quick = true;
+        MediaInfo quickDetails;
+        const auto quickOutput = join(output.path, L"quick.mp4");
+        second.exportMp4(quickOutput, 0, &preset, Collision::Exclusive, cancel, status, progress, &quickDetails, quick);
+        const auto quickSummary = describeMedia(quickDetails.duration, quickDetails.bytes, true, quickDetails.streams,
+                                               L"MP4 ", quickDetails.elapsed);
+        const auto probedDuration = runProcess({tools[1], L"-v", L"error", L"-show_entries", L"format=duration",
+                                              L"-of", L"default=nw=1:nk=1", quickOutput}, cancel);
+        if (quickDetails.duration <= 0 || quickDetails.duration != std::stod(probedDuration) || quickDetails.elapsed < 0 ||
+            quickDetails.bytes != readFile(quickOutput).size() || quickDetails.bytes == secondSegments.bytes ||
+            quickSummary.find(L"视频格式：H.264") == Text::npos || quickSummary.find(L"音频格式：AAC") == Text::npos ||
+            quickSummary.find(L"，导出用时：") == Text::npos)
+            throw Error{L"快速导出或输出文件统计不正确。"};
+        runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", quickOutput, L"-f", L"null", L"-"}, cancel);
         Settings custom;
         custom.video = L"mpeg4";
         custom.width = 240;

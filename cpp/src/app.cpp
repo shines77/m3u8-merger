@@ -138,9 +138,62 @@ struct Result {
     MediaInfo media;
     Segments segments;
     Tools tools{};
+    HardwareEncoders hardware;
     std::unique_ptr<Analysis> analysis;
 };
 using Work = std::function<void(Result&, const Cancel&)>;
+
+class PercentProgress : public CProgressCtrl {
+public:
+    void value(int tenths) {
+        position_ = std::min(1000, std::max(0, tenths));
+        SetPos(position_);
+        Invalidate(FALSE);
+    }
+    int value() const { return position_; }
+protected:
+    afx_msg void OnPaint() {
+        if (GetStyle() & PBS_MARQUEE) { Default(); return; }
+        CPaintDC dc(this);
+        CRect area;
+        GetClientRect(&area);
+        dc.FillSolidRect(area, GetSysColor(COLOR_WINDOW));
+        auto fill = area;
+        fill.right = fill.left + area.Width() * position_ / 1000;
+        dc.FillSolidRect(fill, GetSysColor(COLOR_HIGHLIGHT));
+        CString label;
+        label.Format(L"%d.%d %%", position_ / 10, position_ % 10);
+        CDC mask;
+        CBitmap bitmap;
+        CFont font;
+        const int height = -MulDiv(9, dc.GetDeviceCaps(LOGPIXELSY), 72);
+        if (!mask.CreateCompatibleDC(&dc) || !bitmap.CreateCompatibleBitmap(&dc, area.Width(), area.Height()) ||
+            !font.CreateFont(height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI")) {
+            dc.SetBkMode(TRANSPARENT);
+            dc.SetTextColor(GetSysColor(COLOR_WINDOWTEXT));
+            dc.DrawText(label, area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            return;
+        }
+        const auto oldBitmap = mask.SelectObject(&bitmap);
+        const auto oldFont = mask.SelectObject(&font);
+        // Black mask pixels preserve the bar, and white glyph pixels invert it.
+        mask.FillSolidRect(area, RGB(0, 0, 0));
+        mask.SetBkMode(TRANSPARENT);
+        mask.SetTextColor(RGB(255, 255, 255));
+        mask.DrawText(label, area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        dc.BitBlt(0, 0, area.Width(), area.Height(), &mask, 0, 0, SRCINVERT);
+        mask.SelectObject(oldFont);
+        mask.SelectObject(oldBitmap);
+    }
+    DECLARE_MESSAGE_MAP()
+private:
+    int position_ = 0;
+};
+
+BEGIN_MESSAGE_MAP(PercentProgress, CProgressCtrl)
+    ON_WM_PAINT()
+END_MESSAGE_MAP()
 
 class MainDialog : public CDialog {
 public:
@@ -166,6 +219,10 @@ protected:
         combo(*this, IDC_MODE).AddString(L"转码为 H.264 / AAC");
         combo(*this, IDC_MODE).AddString(L"自定义转码参数");
         combo(*this, IDC_MODE).SetCurSel(1);
+        auto& presets = combo(*this, IDC_ENCODER_PRESET);
+        presets.AddString(L"自动");
+        for (const auto& preset : encoderPresets()) presets.AddString(preset.c_str());
+        presets.SetCurSel(0);
         CRect modeBounds, buttonBounds;
         GetDlgItem(IDC_MODE)->GetWindowRect(&modeBounds);
         auto settingsButton = GetDlgItem(IDC_SETTINGS);
@@ -187,7 +244,8 @@ protected:
             GetDlgItem(id)->ModifyStyle(WS_BORDER | WS_TABSTOP, 0);
         GetDlgItem(IDC_WARNING)->ShowWindow(SW_HIDE);
         DragAcceptFiles();
-        SendDlgItemMessage(IDC_PROGRESS, PBM_SETRANGE32, 0, 100);
+        progress_.SubclassDlgItem(IDC_PROGRESS, this);
+        progress_.SetRange32(0, 1000);
         controls();
         PostMessage(StartupMessage);
         return TRUE;
@@ -227,7 +285,8 @@ protected:
                 case IDC_FOLDER: openExport(true); return TRUE;
                 case IDC_PLAY: openExport(false); return TRUE;
                 case IDC_CLOSE_WINDOW: OnCancel(); return TRUE;
-                case IDC_EXPORT: exportVideo(); return TRUE;
+                case IDC_EXPORT: exportVideo(false); return TRUE;
+                case IDC_QUICK_EXPORT: exportVideo(true); return TRUE;
                 }
             } catch (const Error& error) {
                 reportError(L"处理失败", error.message);
@@ -299,6 +358,7 @@ protected:
         const auto configured = tools_;
         begin(Task::Startup, L"正在检查工具配置…", true, [configured](Result& result, const Cancel& cancel) {
             result.tools = startupTools(configured, appDirectory(), cancel);
+            result.hardware = detectHardwareEncoders(result.tools[0], cancel);
         });
         return 0;
     }
@@ -308,7 +368,7 @@ protected:
         return 0;
     }
     afx_msg LRESULT showProgress(WPARAM value, LPARAM) {
-        SendDlgItemMessage(IDC_PROGRESS, PBM_SETPOS, value);
+        progress_.value(std::max(progress_.value(), static_cast<int>(value)));
         return 0;
     }
     afx_msg LRESULT done(WPARAM, LPARAM address) {
@@ -334,13 +394,15 @@ private:
             showPrograms();
         } else if (result->task == Task::Export) {
             lastExport_ = result->output;
-            status(L"已导出 " + lastExport_ + L"，合并了 " + result->segments.describe() + L"，" +
-                describeMedia(result->media.duration, result->media.bytes, true, result->media.streams, L"MP4 "),
+            status(L"已导出 “" + lastExport_ + L"”，合并了 " + result->segments.describe() + L"，" +
+                describeMedia(result->media.duration, result->media.bytes, true, result->media.streams, L"MP4 ", result->media.elapsed),
                 StatusKind::Export);
-            SendDlgItemMessage(IDC_PROGRESS, PBM_SETPOS, 100);
+            progress_.value(1000);
         } else {
             if (tools_ != result->tools) clearAnalysis();
             tools_ = result->tools;
+            hardware_ = std::move(result->hardware);
+            if (hardware_.empty()) CheckDlgButton(IDC_HARDWARE, BST_UNCHECKED);
             changing_ = true;
             setPath(IDC_FFMPEG, tools_[0]);
             setPath(IDC_FFPROBE, tools_[1]);
@@ -358,6 +420,8 @@ private:
     }
 
     Tools tools_{};
+    HardwareEncoders hardware_;
+    PercentProgress progress_;
     Text lastDirectory_, settingsFile_, suggested_, lastExport_;
     Settings custom_;
     std::unique_ptr<Analysis> analysis_;
@@ -413,7 +477,11 @@ private:
                         IDC_FFMPEG, IDC_FFPROBE, IDC_CHOOSE_FFMPEG, IDC_CHOOSE_FFPROBE, IDC_SEARCH_TOOLS})
             GetDlgItem(id)->EnableWindow(!busy_);
         GetDlgItem(IDC_PROGRAM)->EnableWindow(!busy_ && analysis_ != nullptr);
-        GetDlgItem(IDC_EXPORT)->EnableWindow(!busy_ && analysis_ && readyTools() && enteredTools() == tools_);
+        const bool exportReady = !busy_ && analysis_ && readyTools() && enteredTools() == tools_;
+        GetDlgItem(IDC_EXPORT)->EnableWindow(exportReady);
+        GetDlgItem(IDC_QUICK_EXPORT)->EnableWindow(exportReady);
+        GetDlgItem(IDC_HARDWARE)->EnableWindow(!busy_ && !hardware_.empty() && isFile(tools_[0]) && enteredTools()[0] == tools_[0]);
+        GetDlgItem(IDC_ENCODER_PRESET)->EnableWindow(!busy_);
         GetDlgItem(IDC_CLOSE_WINDOW)->EnableWindow(!busy_);
         GetDlgItem(IDC_FOLDER)->EnableWindow(!busy_ && !lastExport_.empty());
         GetDlgItem(IDC_PLAY)->EnableWindow(!busy_ && !lastExport_.empty());
@@ -427,6 +495,7 @@ private:
             SendDlgItemMessage(IDC_PROGRESS, PBM_SETMARQUEE, FALSE);
             bar->ModifyStyle(PBS_MARQUEE, 0);
         }
+        bar->Invalidate(FALSE);
     }
     void begin(Task task, const Text& title, bool animated, const Work& work) {
         if (busy_) return;
@@ -434,7 +503,7 @@ private:
         busy_ = true;
         controls();
         status(title, task == Task::Export ? StatusKind::Export : StatusKind::Normal);
-        SendDlgItemMessage(IDC_PROGRESS, PBM_SETPOS, 0);
+        progress_.value(0);
         marquee(animated);
         worker_ = std::thread([this, task, work] {
             std::unique_ptr<Result> result(new Result(task));
@@ -466,12 +535,12 @@ private:
         auto group = GetDlgItem(IDC_PROGRESS_GROUP);
         group->GetWindowRect(&bounds);
         group->SetWindowPos(nullptr, 0, 0, bounds.Width(), bounds.Height() + offset, resizeFlags);
-        for (const auto id : {IDC_CLOSE_WINDOW, IDC_PLAY, IDC_EXPORT}) {
+        for (const auto id : {IDC_CLOSE_WINDOW, IDC_PLAY, IDC_EXPORT, IDC_QUICK_EXPORT, IDC_HARDWARE,
+                              IDC_ENCODER_PRESET_LABEL, IDC_ENCODER_PRESET}) {
             auto button = GetDlgItem(id);
             button->GetWindowRect(&bounds);
             ScreenToClient(&bounds);
-            bounds.OffsetRect(0, offset);
-            button->MoveWindow(&bounds);
+            button->SetWindowPos(nullptr, bounds.left, bounds.top + offset, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         if (visible) warning->ShowWindow(SW_SHOW);
         Invalidate();
@@ -523,6 +592,7 @@ private:
         const auto current = tools_;
         begin(Task::Tools, L"正在验证工具路径…", true, [values, current, selected](Result& result, const Cancel& cancel) {
             result.tools = validateTools(values, current, cancel, selected);
+            result.hardware = detectHardwareEncoders(result.tools[0], cancel);
         });
     }
     void search() {
@@ -534,7 +604,8 @@ private:
             const auto configured = startupTools(values, appDirectory(), cancel);
             result.tools = searchTools(configured, appDirectory(), cancel,
                 [this](const Text& text) { postStatus(text); },
-                [this](double value) { PostMessage(ProgressMessage, static_cast<WPARAM>(value)); });
+                [this](double value) { PostMessage(ProgressMessage, static_cast<WPARAM>(value * 10 + 0.5)); });
+            result.hardware = detectHardwareEncoders(result.tools[0], cancel);
         });
     }
     void editSettings() {
@@ -607,7 +678,7 @@ private:
             describeMedia(segments.duration > 0 ? segments.duration : analysis_->duration,
                           segments.bytes, segments.count != 0, program.streams));
     }
-    void exportVideo() {
+    void exportVideo(bool quick) {
         const int index = combo(*this, IDC_PROGRAM).GetCurSel();
         if (!analysis_ || index < 0 || enteredTools() != tools_) return;
         const auto input = pathValue(read(*this, IDC_OUTPUT));
@@ -627,13 +698,19 @@ private:
         const int mode = combo(*this, IDC_MODE).GetCurSel();
         Settings settings = mode == 2 ? custom_ : Settings();
         if (mode == 1) { settings.video = L"h264"; settings.audio = L"aac"; }
+        ExportOptions strategy;
+        strategy.quick = quick;
+        const auto preset = combo(*this, IDC_ENCODER_PRESET).GetCurSel();
+        if (preset > 0) strategy.preset = encoderPresets()[preset - 1];
+        if (IsDlgButtonChecked(IDC_HARDWARE) == BST_CHECKED) strategy.hardware = hardware_;
         auto analysis = analysis_.get();
-        begin(Task::Export, L"正在导出 MP4…", analysis->duration <= 0,
-            [this, analysis, index, mode, settings, collision, output](Result& result, const Cancel& cancel) {
+        const auto duration = analysis->programs[index].segments.duration;
+        begin(Task::Export, quick ? L"正在快速导出 MP4…" : L"正在导出 MP4…", duration <= 0 && analysis->duration <= 0,
+            [this, analysis, index, mode, settings, collision, output, strategy](Result& result, const Cancel& cancel) {
                 result.segments = analysis->programs[index].segments;
                 result.output = analysis->exportMp4(output, index, mode ? &settings : nullptr, collision, cancel,
                     [this](const Text& text) { postStatus(text); },
-                    [this](double value) { PostMessage(ProgressMessage, static_cast<WPARAM>(value)); }, &result.media);
+                    [this](double value) { PostMessage(ProgressMessage, static_cast<WPARAM>(value * 10 + 0.5)); }, &result.media, strategy);
             });
     }
     void openExport(bool folder) {

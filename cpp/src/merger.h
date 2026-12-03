@@ -8,6 +8,9 @@ namespace merger {
 using Tools = std::array<Text, 2>;
 using Status = std::function<void(const Text&)>;
 using Progress = std::function<void(double)>;
+using HardwareEncoders = std::map<Text, Text>;
+const Args& encoderPresets();
+HardwareEncoders detectHardwareEncoders(const Text& ffmpeg, const Cancel&);
 Text toolName(size_t index);
 Tools validateTools(const Tools& entered, const Tools& saved, const Cancel&, int selected = -1);
 Tools startupTools(const Tools& configured, const Text& folder, const Cancel&);
@@ -28,11 +31,11 @@ struct Segments {
 };
 struct MediaInfo {
     std::vector<Stream> streams;
-    double duration = 0;
+    double duration = 0, elapsed = -1;
     unsigned long long bytes = 0;
 };
 Text describeMedia(double duration, unsigned long long bytes, bool knownSize, const std::vector<Stream>&,
-                   const Text& prefix = {});
+                   const Text& prefix = {}, double elapsed = -1);
 struct Program {
     int id = 0, bitrate = 0;
     std::vector<Stream> streams;
@@ -45,12 +48,17 @@ struct Settings {
     int width = 0, height = 0, videoRate = 0, audioRate = 0, sampleRate = 0, channels = 2;
 };
 enum class Collision { Exclusive, Replace, Numbered };
+struct ExportOptions {
+    bool quick = false;
+    Text preset;
+    HardwareEncoders hardware;
+};
 
 class Analysis {
 public:
     Analysis(const Text& source, const Tools&, const Cancel&);
     Text exportMp4(const Text& output, size_t program, const Settings*, Collision, const Cancel&, const Status&,
-                   const Progress&, MediaInfo* details = nullptr);
+                   const Progress&, MediaInfo* details = nullptr, const ExportOptions& = {});
     std::vector<Program> programs;
     Text warning;
     double duration = 0;
@@ -64,6 +72,6 @@ private:
     std::map<int, long long> rates_;
     std::set<Text> encoders_;
     std::map<int, long long> measureRates(const Cancel&, const Args& input, double limit = 0);
-    Args encode(const std::vector<Stream>&, const Settings&, const Cancel&, const Status&);
+    Args encode(const std::vector<Stream>&, const Settings&, const Cancel&, const Status&, const ExportOptions&);
 };
 }

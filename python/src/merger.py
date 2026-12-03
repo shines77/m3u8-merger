@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from time import monotonic
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from media_summary import Segments, positive_duration, positive_int
@@ -406,6 +407,35 @@ def find_tools():
     return tools
 
 
+def list_encoders(ffmpeg, job):
+    output = job.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-encoders"])
+    return set(re.findall(r"^\s*[VA][A-Z.]{5}\s+(\S+)", output, re.MULTILINE))
+
+
+def detect_hardware_encoders(ffmpeg, job):
+    if not ffmpeg:
+        return {}
+    try:
+        encoders = list_encoders(ffmpeg, job)
+    except (OSError, MergeError):
+        return {}
+    hardware = {}
+    for codec in ("h264", "hevc", "av1", "vp9"):
+        for suffix in ("nvenc", "qsv", "amf"):
+            encoder = f"{codec}_{suffix}"
+            if encoder not in encoders:
+                continue
+            try:
+                job.run([ffmpeg, "-hide_banner", "-v", "error", "-xerror", "-nostdin", "-f", "lavfi",
+                         "-i", "color=size=640x360:rate=30,format=nv12", "-frames:v", "1", "-c:v", encoder,
+                         "-b:v", "2M", "-f", "null", "-"])
+            except (OSError, MergeError):
+                continue
+            hardware[codec] = encoder
+            break
+    return hardware
+
+
 def hls_input_options(executable, playlist, job):
     demuxer = job.run([executable, "-hide_banner", "-loglevel", "error", "-h", "demuxer=hls"])
     options = ["-protocol_whitelist", "file,crypto", "-allowed_extensions", "ALL"]
@@ -565,10 +595,9 @@ class Analysis:
                 rates[index] = round(size * 8 / duration)
         return rates
 
-    def encode_options(self, settings, streams, job, status):
+    def encode_options(self, settings, streams, job, status, *, quick=False, preset=None, hardware=None):
         if self.encoders is None:
-            output = job.run([self.ffmpeg, "-hide_banner", "-loglevel", "error", "-encoders"])
-            self.encoders = set(re.findall(r"^\s*[VA][A-Z.]{5}\s+(\S+)", output, re.MULTILINE))
+            self.encoders = list_encoders(self.ffmpeg, job)
         options = []
         track_indexes = defaultdict(int)
         for stream in streams:
@@ -581,20 +610,20 @@ class Analysis:
             if not (settings.video_rate if kind == "video" else settings.audio_rate):
                 codec = (settings.video_codec if kind == "video" else settings.audio_codec) or stream.get("codec_name")
                 if codec not in {"alac", "flac"}:
-                    if self.source_rates is None:
+                    if not quick and self.source_rates is None:
                         status("正在测量原始音视频码率…")
                         self.source_rates = self.measure_rates(job, self.probe_options)
-                    reported_rate = str(stream.get("bit_rate", "0"))
-                    original_rate = self.source_rates.get(stream["index"])
-                    if not original_rate and reported_rate.isdecimal():
-                        original_rate = int(reported_rate)
-                    if not original_rate:
+                    rates = self.sampled_rates if quick else self.source_rates
+                    original_rate = rates.get(stream["index"]) or positive_int(stream.get("bit_rate"))
+                    if not quick and not original_rate:
                         raise MergeError("无法测量该轨道的原始码率，请在设置中指定目标码率。")
-            options += track_options(settings, stream, index, self.encoders, original_rate)
+            options += track_options(settings, stream, index, self.encoders, original_rate,
+                                     preset=preset or ("veryfast" if quick else None), hardware=hardware)
         return options
 
     def export(self, destination, program, settings, overwrite, job, progress, status=lambda _: None,
-               *, numbered=False, inspect=False):
+               *, numbered=False, inspect=False, quick=False, preset=None, hardware=None):
+        started = monotonic()
         destination = destination.absolute()
         if not numbered and destination.resolve() in self.resources:
             raise MergeError("输出路径与播放列表引用的源文件相同。")
@@ -606,10 +635,11 @@ class Analysis:
         ]
         if settings is True:
             settings = H264_AAC
-        options = self.encode_options(settings, streams, job, status) if settings else []
+        options = self.encode_options(settings, streams, job, status,
+                                      quick=quick, preset=preset, hardware=hardware) if settings else []
         if self.input_options is None:
             self.input_options = hls_input_options(self.ffmpeg, self.prepared, job)
-        status("正在导出 MP4…")
+        status("正在快速导出 MP4…" if quick else "正在导出 MP4…")
 
         def report_progress(line):
             if line.startswith("out_time_us="):
@@ -643,7 +673,15 @@ class Analysis:
             with job.lock:
                 job.check()
                 output = publish_output(temporary, destination, overwrite, numbered)
-            return (output, details) if inspect else output
+            if not inspect:
+                return output
+            try:
+                details["size"] = output.stat().st_size
+            except OSError:
+                # The temporary and published paths refer to the same file.
+                pass
+            details["elapsed"] = monotonic() - started
+            return output, details
 
 
 def program_quality(program):

@@ -2,6 +2,7 @@
 #include <shlwapi.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cwctype>
 #include <fstream>
@@ -453,6 +454,61 @@ Text numberedPath(const Text& path, unsigned index) {
     result << name.substr(0, ext) << L'-' << std::setw(3) << std::setfill(L'0') << index << name.substr(ext);
     return join(parent(path), result.str());
 }
+
+std::set<Text> listEncoders(const Text& ffmpeg, const Cancel& cancel) {
+    std::set<Text> encoders;
+    std::wistringstream list(wide(runProcess({ffmpeg, L"-hide_banner", L"-loglevel", L"error", L"-encoders"}, cancel)));
+    Text row;
+    while (std::getline(list, row)) {
+        std::wistringstream fields(row);
+        Text flags, name;
+        if (fields >> flags >> name && flags.size() == 6 && (flags.front() == L'V' || flags.front() == L'A'))
+            encoders.insert(name);
+    }
+    return encoders;
+}
+
+void applyPreset(Args& options, const Text& encoder, const Text& selector, const Text& preset) {
+    if (preset.empty()) return;
+    const auto& presets = encoderPresets();
+    const auto index = static_cast<size_t>(std::find(presets.begin(), presets.end(), preset) - presets.begin());
+    if (index == presets.size()) throw Error{L"不支持此编码预设。"};
+    const Text nvenc[] = {L"p1", L"p2", L"p3", L"p4", L"p5"};
+    const Text amf[] = {L"speed", L"speed", L"balanced", L"balanced", L"quality"};
+    if (encoder.find(L"_nvenc") != Text::npos) append(options, {L"-preset" + selector, nvenc[index]});
+    else if (encoder.find(L"_qsv") != Text::npos) append(options, {L"-preset" + selector, index == 0 ? L"veryfast" : preset});
+    else if (encoder.find(L"_amf") != Text::npos) append(options, {L"-quality" + selector, amf[index]});
+    else if (encoder == L"libx264" || encoder == L"libx265") append(options, {L"-preset" + selector, preset});
+    else if (encoder == L"libsvtav1") append(options, {L"-preset" + selector, std::to_wstring(12 - index)});
+    else if (encoder == L"libaom-av1") append(options, {L"-cpu-used" + selector, std::to_wstring(8 - index / 2)});
+}
+}
+
+const Args& encoderPresets() {
+    static const Args presets{L"ultrafast", L"veryfast", L"fast", L"medium", L"slow"};
+    return presets;
+}
+
+HardwareEncoders detectHardwareEncoders(const Text& ffmpeg, const Cancel& cancel) {
+    HardwareEncoders hardware;
+    if (ffmpeg.empty()) return hardware;
+    std::set<Text> encoders;
+    try { encoders = listEncoders(ffmpeg, cancel); }
+    catch (const Error&) { return hardware; }
+    for (const Text codec : {L"h264", L"hevc", L"av1", L"vp9"}) {
+        for (const Text suffix : {L"_nvenc", L"_qsv", L"_amf"}) {
+            const auto encoder = codec + suffix;
+            if (!encoders.count(encoder)) continue;
+            try {
+                runProcess({ffmpeg, L"-hide_banner", L"-v", L"error", L"-xerror", L"-nostdin", L"-f", L"lavfi",
+                    L"-i", L"color=size=640x360:rate=30,format=nv12", L"-frames:v", L"1", L"-c:v", encoder,
+                    L"-b:v", L"2M", L"-f", L"null", L"-"}, cancel);
+                hardware.emplace(codec, encoder);
+                break;
+            } catch (const Error&) { /* A listed encoder may lack a usable device or driver. */ }
+        }
+    }
+    return hardware;
 }
 
 Text toolName(size_t index) { return index ? L"ffprobe" : L"ffmpeg"; }
@@ -600,9 +656,11 @@ Text channelText(const Stream& stream) {
 }
 }
 Text describeMedia(double duration, unsigned long long bytes, bool knownSize, const std::vector<Stream>& streams,
-                   const Text& prefix) {
+                   const Text& prefix, double elapsed) {
     auto summary = prefix + L"视频总时长：" + durationText(duration) + L"，文件大小：" +
-        (knownSize ? sizeText(bytes) : L"未知") + L"。";
+        (knownSize ? sizeText(bytes) : L"未知");
+    if (elapsed >= 0) summary += L"，导出用时：" + (elapsed == 0 ? L"0 秒" : durationText(elapsed));
+    summary += L"。";
     Text videoDetails, audioDetails;
     for (const auto& stream : streams) {
         const bool video = stream.kind == L"video";
@@ -774,7 +832,8 @@ std::map<int, long long> Analysis::measureRates(const Cancel& cancel, const Args
     return rates;
 }
 
-Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settings, const Cancel& cancel, const Status& status) {
+Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settings, const Cancel& cancel,
+                      const Status& status, const ExportOptions& strategy) {
     Args options;
     std::map<Text, int> indexes;
     static const std::map<Text, Args> candidates = {
@@ -791,23 +850,19 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
         const auto rate = video ? settings.videoRate : settings.audioRate;
         if (codec == stream.codec && !rate &&
             (video ? settings.width == 0 && settings.fps.empty() : !settings.sampleRate && settings.channels == stream.channels)) continue;
-        if (encoders_.empty()) {
-            std::wistringstream list(wide(runProcess({tools_[0], L"-hide_banner", L"-loglevel", L"error", L"-encoders"}, cancel)));
-            Text row;
-            while (std::getline(list, row)) {
-                std::wistringstream fields(row);
-                Text flags, name;
-                if (fields >> flags >> name && flags.size() == 6 && (flags.front() == L'V' || flags.front() == L'A'))
-                    encoders_.insert(name);
-            }
-        }
+        if (encoders_.empty()) encoders_ = listEncoders(tools_[0], cancel);
         const auto available = candidates.count(codec) ? candidates.at(codec) : Args{codec};
-        const auto encoder = std::find_if(available.begin(), available.end(), [&](const Text& name) { return encoders_.count(name) != 0; });
-        if (encoder == available.end()) throw Error{L"当前 FFmpeg 缺少编码器。 " + codec};
-        append(options, {L"-c" + selector, *encoder});
+        const auto software = std::find_if(available.begin(), available.end(), [&](const Text& name) { return encoders_.count(name) != 0; });
+        const auto hardware = video ? strategy.hardware.find(codec) : strategy.hardware.end();
+        const bool accelerated = hardware != strategy.hardware.end();
+        if (!accelerated && software == available.end()) throw Error{L"当前 FFmpeg 缺少编码器。 " + codec};
+        const auto& encoder = accelerated ? hardware->second : *software;
+        append(options, {L"-c" + selector, encoder});
         if (codec != L"alac" && codec != L"flac") {
             long long bitrate = rate * 1000LL;
-            if (!bitrate) {
+            if (!bitrate && strategy.quick) {
+                bitrate = stream.measuredBitRate > 0 ? stream.measuredBitRate : stream.bitRate;
+            } else if (!bitrate) {
                 if (!measured_) {
                     status(L"正在测量原始音视频码率…");
                     rates_ = measureRates(cancel, probeInput_);
@@ -816,7 +871,7 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
                 bitrate = rates_.count(stream.index) ? rates_.at(stream.index) : stream.bitRate;
                 if (!bitrate) throw Error{L"无法测量原始码率，请指定目标码率。"};
             }
-            append(options, {L"-b" + selector, std::to_wstring(bitrate)});
+            if (bitrate > 0) append(options, {L"-b" + selector, std::to_wstring(bitrate)});
         }
         if (video) {
             append(options, {L"-fps_mode" + selector, settings.fps.empty() ? L"passthrough" : L"cfr"});
@@ -827,11 +882,14 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
                     L"scale=w='max(2,trunc(min(" + w + L"," + h + L"*dar)/2)*2)':h='max(2,trunc(min(" +
                     h + L"," + w + L"/dar)/2)*2)',setsar=1,pad=" + w + L":" + h + L":(ow-iw)/2:(oh-ih)/2"});
             }
-            if (*encoder == L"libx264") append(options, {L"-preset" + selector, L"fast"});
-            if (*encoder == L"libx265") append(options, {L"-x265-params" + selector, L"log-level=0"});
-            if (*encoder == L"libsvtav1") append(options, {L"-preset" + selector, L"8"});
-            if (*encoder == L"libaom-av1") append(options, {L"-cpu-used" + selector, L"6"});
-            if (codec == L"h264" || codec == L"av1" || codec == L"hevc" || codec == L"mpeg4" || codec == L"vp9")
+            const auto preset = strategy.preset.empty() && strategy.quick ? Text(L"veryfast") : strategy.preset;
+            if (!preset.empty()) applyPreset(options, encoder, selector, preset);
+            else if (encoder == L"libx264") append(options, {L"-preset" + selector, L"fast"});
+            else if (encoder == L"libsvtav1") append(options, {L"-preset" + selector, L"8"});
+            else if (encoder == L"libaom-av1") append(options, {L"-cpu-used" + selector, L"6"});
+            if (encoder == L"libx265") append(options, {L"-x265-params" + selector, L"log-level=0"});
+            if (accelerated) append(options, {L"-pix_fmt" + selector, L"nv12"});
+            else if (codec == L"h264" || codec == L"av1" || codec == L"hevc" || codec == L"mpeg4" || codec == L"vp9")
                 append(options, {L"-pix_fmt" + selector, L"yuv420p"});
         } else {
             const auto sampleRate = settings.sampleRate ? settings.sampleRate : stream.sampleRate;
@@ -843,7 +901,9 @@ Args Analysis::encode(const std::vector<Stream>& streams, const Settings& settin
 }
 
 Text Analysis::exportMp4(const Text& output, size_t program, const Settings* settings, Collision collision,
-                         const Cancel& cancel, const Status& status, const Progress& progress, MediaInfo* details) {
+                         const Cancel& cancel, const Status& status, const Progress& progress, MediaInfo* details,
+                         const ExportOptions& strategy) {
+    const auto started = std::chrono::steady_clock::now();
     const auto destination = fullPath(output);
     if (collision != Collision::Numbered && resources_.count(lower(destination))) throw Error{L"输出路径是输入文件。"};
     if (collision == Collision::Exclusive && exists(destination)) throw Error{L"输出文件已存在。"};
@@ -852,9 +912,9 @@ Text Analysis::exportMp4(const Text& output, size_t program, const Settings* set
         if (track.kind == L"video" || track.kind == L"audio" ||
             (track.kind == L"subtitle" && (track.codec == L"webvtt" || track.codec == L"mov_text")))
             streams.push_back(track);
-    const auto options = settings ? encode(streams, *settings, cancel, status) : Args{};
+    const auto options = settings ? encode(streams, *settings, cancel, status, strategy) : Args{};
     if (ffmpegInput_.empty()) ffmpegInput_ = inputOptions(tools_[0], prepared_, cancel);
-    status(L"正在导出 MP4…");
+    status(strategy.quick ? L"正在快速导出 MP4…" : L"正在导出 MP4…");
     Scratch temporary(parent(destination));
     const auto file = join(temporary.path, L"export.mp4");
     Args command{tools_[0], L"-hide_banner", L"-loglevel", L"error", L"-nostdin", L"-progress", L"pipe:1", L"-nostats"};
@@ -864,11 +924,13 @@ Text Analysis::exportMp4(const Text& output, size_t program, const Settings* set
     append(command, {L"-c", L"copy", L"-c:s", L"mov_text"});
     append(command, options);
     append(command, {L"-movflags", L"+faststart", file});
+    const auto segmentDuration = programs.at(program).segments.duration;
+    const auto expectedDuration = segmentDuration > 0 ? segmentDuration : duration;
     runProcess(command, cancel, [&](const std::string& line) {
-        if (duration > 0 && line.compare(0, 12, "out_time_us=") == 0)
-            progress(std::max(0.0, std::min(99.0, _atoi64(line.c_str() + 12) * 0.0001 / duration)));
+        if (expectedDuration > 0 && line.compare(0, 12, "out_time_us=") == 0)
+            progress(std::max(0.0, std::min(99.9, _atoi64(line.c_str() + 12) * 0.0001 / expectedDuration)));
     });
-    if (!isFile(file)) throw Error{L"未生成有效 MP4。"};
+    if (!isFile(file) || !fileSize(file)) throw Error{L"未生成有效 MP4。"};
     if (details) {
         *details = MediaInfo();
         details->bytes = fileSize(file);
@@ -883,7 +945,14 @@ Text Analysis::exportMp4(const Text& output, size_t program, const Settings* set
         check(cancel);
         const auto path = collision == Collision::Numbered ? numberedPath(destination, index) : destination;
         if (collision == Collision::Numbered && exists(path)) continue;
-        if (MoveFileExW(file.c_str(), path.c_str(), collision == Collision::Replace ? MOVEFILE_REPLACE_EXISTING : 0)) return path;
+        if (MoveFileExW(file.c_str(), path.c_str(), collision == Collision::Replace ? MOVEFILE_REPLACE_EXISTING : 0)) {
+            if (details) {
+                try { details->bytes = fileSize(path); }
+                catch (const Error&) { /* Retain the measured size of the same file before publication. */ }
+                details->elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            }
+            return path;
+        }
         const auto error = GetLastError();
         if (collision != Collision::Numbered || (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS))
             throw Error{L"无法保存输出文件（Windows 错误 " + std::to_wstring(error) + L"）。"};

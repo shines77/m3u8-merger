@@ -101,7 +101,9 @@ def describe_tracks(streams, measured=None):
     return "\n".join(lines)
 
 
-def describe_media(duration, size, streams, measured=None, *, prefix=""):
+def describe_media(duration, size, streams, measured=None, *, prefix="", elapsed=None):
     summary = f"{prefix}视频总时长：{format_duration(duration)}，文件大小：{format_size(size)}"
+    if elapsed is not None:
+        summary += f"，导出用时：{format_duration(elapsed) if elapsed else '0 秒'}"
     tracks = describe_tracks(streams, measured)
     return summary + ("。\n" + tracks if tracks else "。")

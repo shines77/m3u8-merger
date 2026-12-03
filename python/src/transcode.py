@@ -15,6 +15,7 @@ VIDEO_RATES = (10000, 8000, 6000, 4000, 3000, 2500, 2000, 1500, 1000, 850, 768, 
 SAMPLE_RATES = (48000, 44100, 32000, 22050, 11025)
 CHANNELS = {"5.1": 6, "双声道": 2, "单声道": 1}
 AUDIO_RATES = (320, 256, 192, 160, 128, 96, 64, 48, 32)
+ENCODER_PRESETS = ("ultrafast", "veryfast", "fast", "medium", "slow")
 
 ENCODERS = {
     "av1": ("libsvtav1", "libaom-av1", "librav1e"),
@@ -52,11 +53,29 @@ class TranscodeSettings:
 H264_AAC = TranscodeSettings(video_codec="h264", audio_codec="aac")
 
 
-def track_options(settings, stream, index, encoders, original_rate):
+def preset_options(encoder, selector, preset):
+    index = ENCODER_PRESETS.index(preset)
+    if encoder.endswith("_nvenc"):
+        return [f"-preset:{selector}", f"p{index + 1}"]
+    if encoder.endswith("_qsv"):
+        return [f"-preset:{selector}", "veryfast" if index == 0 else preset]
+    if encoder.endswith("_amf"):
+        return [f"-quality:{selector}", ("speed", "speed", "balanced", "balanced", "quality")[index]]
+    if encoder in {"libx264", "libx265"}:
+        return [f"-preset:{selector}", preset]
+    if encoder == "libsvtav1":
+        return [f"-preset:{selector}", str(12 - index)]
+    if encoder == "libaom-av1":
+        return [f"-cpu-used:{selector}", str(8 - index // 2)]
+    return []
+
+
+def track_options(settings, stream, index, encoders, original_rate, *, preset=None, hardware=None):
     video = stream["codec_type"] == "video"
     selector = f"{'v' if video else 'a'}:{index}"
     codec = (settings.video_codec if video else settings.audio_codec) or stream.get("codec_name")
-    encoder = next((name for name in ENCODERS.get(codec, (codec,)) if name in encoders), None)
+    accelerated = (hardware or {}).get(codec) if video else None
+    encoder = accelerated or next((name for name in ENCODERS.get(codec, (codec,)) if name in encoders), None)
     if not encoder:
         raise ValueError(f"当前 FFmpeg 没有 {codec or '源格式'} 编码器，请选择其他编码。")
     bitrate = settings.video_rate if video else settings.audio_rate
@@ -77,15 +96,19 @@ def track_options(settings, stream, index, encoders, original_rate):
                 f"scale=w='{fit_width}':h='{fit_height}',setsar=1,"
                 f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
             ]
-        if encoder == "libx264":
+        if preset:
+            options += preset_options(encoder, selector, preset)
+        elif encoder == "libx264":
             options += [f"-preset:{selector}", "fast"]
-        elif encoder == "libx265":
-            options += [f"-x265-params:{selector}", "log-level=0"]
         elif encoder == "libsvtav1":
             options += [f"-preset:{selector}", "8"]
         elif encoder == "libaom-av1":
             options += [f"-cpu-used:{selector}", "6"]
-        if codec in {"h264", "av1", "hevc", "mpeg4", "vp9"}:
+        if encoder == "libx265":
+            options += [f"-x265-params:{selector}", "log-level=0"]
+        if accelerated:
+            options += [f"-pix_fmt:{selector}", "nv12"]
+        elif codec in {"h264", "av1", "hevc", "mpeg4", "vp9"}:
             options += [f"-pix_fmt:{selector}", "yuv420p"]
     else:
         layout = {1: "mono", 2: "stereo", 6: "5.1"}[settings.channels]
