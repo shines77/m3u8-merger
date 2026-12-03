@@ -696,7 +696,18 @@ Python 和 C++ 已同步。启动时，以及每次应用搜索到的 FFmpeg 后
 
 ## AI
 
+### v1.0.0 发行文件
 
+五个 Windows 发行文件已整理到 [发布目录](dist/v1.0.0)。
+
+- Python x64：[完整版](dist/v1.0.0/M3U8Merger.exe) · [轻量版](dist/v1.0.0/M3U8Merger-Lite.exe)
+- C++：[x86 便携版](dist/v1.0.0/M3U8Merger-Portable-x86.exe) · [x64 便携版](dist/v1.0.0/M3U8Merger-Portable-x64.exe) · [x64 全用户安装版](dist/v1.0.0/M3U8Merger-Setup-x64.exe)
+
+### 验证与标签
+
+两个 Python EXE、两个 C++ 便携 EXE，以及从安装包解出的程序，均通过启动、两个样例的导出和完整解码验证。安装包内的应用与 x64 便携版的 SHA-256 一致，并能自动识别随包的 FFmpeg 和 FFprobe。
+
+本地 Git 标签 `v1.0.0` 已指向打包使用的提交 `d5c8697`。未执行系统安装或推送。
 
 ## Me
 
