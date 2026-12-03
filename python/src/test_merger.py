@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from ffmpeg_tools import TOOL_NAMES, configure_tools
 from media_summary import describe_media, format_duration, format_size
 from merger import (Analysis, Job, MergeError, Playlist, detect_hardware_encoders, find_tools, preview_path,
                     publish_output, rate_windows, sample_media, sample_path)
@@ -280,6 +281,43 @@ class TranscodeTest(unittest.TestCase):
             self.assertEqual((video["codec_name"], video["width"], video["height"]), ("av1", 240, 320))
             self.assertEqual(video["avg_frame_rate"], "60000/1001")
             self.assertEqual((audio["sample_rate"], audio["channel_layout"]), ("44100", "5.1"))
+
+
+class ToolPairingTest(unittest.TestCase):
+    def test_either_new_tool_replaces_the_other_with_its_sibling(self):
+        with TemporaryDirectory() as folder:
+            old, new = (Path(folder) / label for label in ("old", "new"))
+            old.mkdir()
+            new.mkdir()
+            saved = {name: str(old / f"{name}.exe") for name in TOOL_NAMES}
+            expected = {name: str(new / f"{name}.exe") for name in TOOL_NAMES}
+            for path in (*saved.values(), *expected.values()):
+                Path(path).touch()
+            job = Job()
+            with patch.object(job, "run", side_effect=lambda command: f"{command[0].stem} version 8.0.1") as run:
+                for name in TOOL_NAMES:
+                    with self.subTest(name=name):
+                        values = {**saved, name: expected[name]}
+                        self.assertEqual(configure_tools(values, saved, job), expected)
+                        self.assertEqual(run.call_count, 2)
+                        run.reset_mock()
+
+    def test_missing_or_invalid_sibling_keeps_the_separately_configured_path(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            old_probe = root / "ffprobe.exe"
+            old_probe.touch()
+            new = root / "new"
+            new.mkdir()
+            new_ffmpeg = new / "ffmpeg.exe"
+            new_ffmpeg.touch()
+            saved = {"ffprobe": str(old_probe)}
+            paths = {**saved, "ffmpeg": str(new_ffmpeg)}
+            job = Job()
+            with patch.object(job, "run", return_value="ffmpeg version 8.0.1"):
+                self.assertEqual(configure_tools(paths, saved, job, selected="ffmpeg"), paths)
+                (new / "ffprobe.exe").touch()
+                self.assertEqual(configure_tools(paths, saved, job, selected="ffmpeg"), paths)
 
 
 class OutputTest(unittest.TestCase):

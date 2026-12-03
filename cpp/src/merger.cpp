@@ -555,20 +555,35 @@ HardwareEncoders detectHardwareEncoders(const Text& ffmpeg, const Cancel& cancel
 Text toolName(size_t index) { return index ? L"ffprobe" : L"ffmpeg"; }
 Tools validateTools(const Tools& entered, const Tools& saved, const Cancel& cancel, int selected) {
     Tools result{};
-    int changed = selected;
-    for (size_t i = 0; i < result.size(); ++i) {
-        if (pathText(entered[i]).empty()) continue;
-        const auto path = fullPath(pathText(entered[i]));
-        if (static_cast<int>(i) != selected && samePath(path, saved[i])) {
-            if (isFile(path)) result[i] = path;
-            continue;
+    const auto enteredPath = [&](size_t index) {
+        const auto path = pathText(entered[index]);
+        return path.empty() ? Text{} : fullPath(path);
+    };
+    if (selected < 0) {
+        for (size_t i = 0; i < entered.size(); ++i) {
+            const auto path = enteredPath(i);
+            if (!path.empty() && !samePath(path, saved[i])) { selected = static_cast<int>(i); break; }
         }
-        result[i] = validateTool(i, path, cancel);
-        if (changed < 0) changed = static_cast<int>(i);
     }
-    if (changed >= 0 && !result[changed].empty() && result[1 - changed].empty()) {
-        const auto other = static_cast<size_t>(1 - changed);
-        result[other] = tryTool(other, join(parent(result[changed]), toolName(other) + L".exe"), cancel);
+    Text rejectedSibling;
+    if (selected >= 0) {
+        const auto path = enteredPath(selected);
+        if (!path.empty()) {
+            result[selected] = validateTool(selected, path, cancel);
+            const auto other = static_cast<size_t>(1 - selected);
+            const auto sibling = join(parent(result[selected]), toolName(other) + L".exe");
+            result[other] = tryTool(other, sibling, cancel);
+            if (!result[other].empty()) return result;
+            rejectedSibling = sibling;
+        }
+    }
+    for (size_t i = 0; i < result.size(); ++i) {
+        if (static_cast<int>(i) == selected) continue;
+        const auto path = enteredPath(i);
+        if (path.empty() || samePath(path, rejectedSibling)) continue;
+        if (samePath(path, saved[i])) {
+            if (isFile(path)) result[i] = path;
+        } else result[i] = validateTool(i, path, cancel);
     }
     return result;
 }

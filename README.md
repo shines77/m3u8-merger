@@ -16,7 +16,7 @@
 - 便携版为 `cpp/dist/M3U8Merger-Portable-x86.exe` 和 `cpp/dist/M3U8Merger-Portable-x64.exe`。窗口标题会标明语言和位数。32 位 Windows 使用 x86 应用和 x86 工具。64 位 Windows 可以运行两个便携版，并调用系统支持的任一位数的 FFmpeg 和 FFprobe。 [Windows 跨位数进程调用](https://learn.microsoft.com/en-us/windows/win32/winprog64/interprocess-communication)
 - 全用户安装版为 `cpp/dist/M3U8Merger-Setup-x64.exe`。它使用同一个 x64 便携应用 EXE，并把 x64 FFmpeg 和 FFprobe 放在应用旁边。安装时通过 UAC 请求管理员权限，安装到 64 位 Program Files，并建立全用户开始菜单入口。应用以普通用户权限运行。
 
-可把两个工具放到 EXE 旁边，或在界面分别配置。启动时先验证保存的路径，某项不可用时验证 EXE 同目录的同名工具，并自动填入和保存可用路径。也可直接编辑完整路径后按 Enter 应用。工具配置和上次浏览目录位于当前用户的 `%LOCALAPPDATA%\M3U8MergerCpp`。
+可把两个工具放到 EXE 旁边，或在界面分别配置。启动时先验证保存的路径，某项不可用时验证 EXE 同目录的同名工具，并自动填入和保存可用路径。选定新文件或编辑完整路径后按 Enter 应用时，若新目录也有可运行的另一工具，应用会同时切换并保存两者。工具配置和上次浏览目录位于当前用户的 `%LOCALAPPDATA%\M3U8MergerCpp`。
 
 ### 构建与验证
 
@@ -64,7 +64,7 @@ $release = @{
 ### 运行 Windows EXE
 
 - `python/dist/M3U8Merger.exe` 是 Windows x64 完整版，内含 Python、Tkinter、FFmpeg 和 FFprobe，无需安装运行环境或配置 `PATH`。
-- `python/dist/M3U8Merger-Lite.exe` 是 Windows x64 轻量版，使用外部 FFmpeg 和 FFprobe，无需安装 Python。启动时检查已保存的工具路径，某项缺失或无法运行时，先验证应用旁边的同名工具，再询问是否搜索应用目录、`PATH` 及 WinGet、Scoop、Chocolatey 等常见位置。可分别输入工具的完整路径后按 Enter 应用，或点击各自的「选择」。工具可以分开放置。另一项尚未设置时，应用尝试补全该目录中的工具，并保存可用的完整路径。
+- `python/dist/M3U8Merger-Lite.exe` 是 Windows x64 轻量版，使用外部 FFmpeg 和 FFprobe，无需安装 Python。启动时检查已保存的工具路径，某项缺失或无法运行时，先验证应用旁边的同名工具，再询问是否搜索应用目录、`PATH` 及 WinGet、Scoop、Chocolatey 等常见位置。可分别输入工具的完整路径后按 Enter 应用，或点击各自的「选择」。应用某项新路径时，也会切换到同目录中可运行的另一工具并保存两者。没有可用的同目录工具时，可继续使用分开配置的路径。
 
 两个 EXE 版本首次浏览都从各自的 EXE 目录打开。
 

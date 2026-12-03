@@ -126,6 +126,7 @@ class MergerWindow:
         self.tools_history = preferences / "ffmpeg-tools.json"
         self.light = light
         self.tools = {}
+        self.last_tool_edited = None
         self.tools_buttons = ()
         self.tool_paths = {}
         self.tool_entries = {}
@@ -234,8 +235,8 @@ class MergerWindow:
         self.quick_export_button.grid(row=0, column=4)
         self.source.trace_add("write", self.source_changed)
         self.mode.trace_add("write", self.suggest_output)
-        for field in self.tool_paths.values():
-            field.trace_add("write", self.tool_path_changed)
+        for name, field in self.tool_paths.items():
+            field.trace_add("write", lambda *_, tool=name: self.tool_path_changed(tool))
         self.program_box.bind("<<ComboboxSelected>>", self.program_changed)
         self.source_entry.bind("<Return>", lambda _: self.analyze() if self.job is None else None)
         root.protocol("WM_DELETE_WINDOW", self.request_close)
@@ -292,18 +293,24 @@ class MergerWindow:
         values = {name: field.get().strip().strip('"') for name, field in self.tool_paths.items()}
         return {name: value for name, value in values.items() if value}
 
-    def tool_path_changed(self, *_):
+    def tool_path_changed(self, name):
+        self.last_tool_edited = name
         self.refresh_export_button()
         if self.job is None and self.entered_tools() != self.tools:
             self.set_status("按 Enter 应用工具路径，或点击「分析列表」。")
 
     def apply_tools(self, values, selected=None):
         if self.job is None:
+            selected = selected or self.changed_tool(values)
             def work(job):
                 tools = configure_tools(values, self.tools, job, selected)
                 return tools, self.probe_hardware(tools.get("ffmpeg"), job)
 
             self.start_job("tools", "正在验证工具路径…", work, animated=True)
+
+    def changed_tool(self, values):
+        name = self.last_tool_edited
+        return name if values.get(name) != self.tools.get(name) else None
 
     def choose_tool(self, name):
         values = self.entered_tools()
@@ -329,9 +336,10 @@ class MergerWindow:
         )
         if approved:
             values = self.entered_tools()
+            selected = self.changed_tool(values)
 
             def work(job):
-                current = configure_tools(values, self.tools, job) if values != self.tools else self.tools
+                current = configure_tools(values, self.tools, job, selected) if values != self.tools else self.tools
                 tools = search_installations(
                     application_directory(), current, job,
                     lambda index, total: self.events.put(("search_progress", (index, total))),
@@ -648,6 +656,7 @@ class MergerWindow:
                 for name in TOOL_NAMES:
                     self.tool_paths[name].set(value.get(name, ""))
                     self.tool_entries[name].xview_moveto(1.0)
+                self.last_tool_edited = None
                 try:
                     self.tools_history.parent.mkdir(parents=True, exist_ok=True)
                     self.tools_history.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")

@@ -60,27 +60,30 @@ def startup_tools(current, app_dir, job, legacy_dir=None):
 
 
 def configure_tools(values, current, job, selected=None):
-    existing = existing_tools(current)
+    paths = {name: Path(values[name]).absolute() for name in TOOL_NAMES if values.get(name)}
+    if selected is None:
+        selected = next((name for name, path in paths.items() if current.get(name) != str(path)), None)
     tools = {}
-    changed = selected
-    for name in TOOL_NAMES:
-        value = values.get(name)
-        if not value:
+    rejected_sibling = None
+    if selected in paths:
+        tools[selected] = validate_tool(selected, paths[selected], job)
+        other = next(name for name in TOOL_NAMES if name != selected)
+        sibling = paths[selected].with_name(f"{other}.exe")
+        try:
+            tools[other] = validate_tool(other, sibling, job)
+        except (MergeError, OSError):
+            rejected_sibling = sibling
+        else:
+            return tools
+    existing = existing_tools(current)
+    for name, path in paths.items():
+        if name == selected or path == rejected_sibling:
             continue
-        path = Path(value).absolute()
-        if name != selected and current.get(name) == str(path):
+        if current.get(name) == str(path):
             if name in existing:
                 tools[name] = existing[name]
         else:
             tools[name] = validate_tool(name, path, job)
-            changed = changed or name
-    if len(tools) == 1 and changed in tools:
-        other = next(name for name in TOOL_NAMES if name not in tools)
-        sibling = Path(tools[changed]).with_name(f"{other}.exe")
-        try:
-            tools[other] = validate_tool(other, sibling, job)
-        except (MergeError, OSError):
-            pass
     return tools
 
 

@@ -264,6 +264,7 @@ protected:
                 combo(*this, IDC_MODE).SetCurSel(0);
             }
             if (id == IDC_FFMPEG || id == IDC_FFPROBE) {
+                lastToolEdited_ = id == IDC_FFMPEG ? 0 : 1;
                 if (enteredTools() != tools_) status(L"按 Enter 应用工具路径，或点击「分析列表」。");
                 controls();
             }
@@ -408,6 +409,7 @@ private:
             setPath(IDC_FFMPEG, tools_[0]);
             setPath(IDC_FFPROBE, tools_[1]);
             changing_ = false;
+            lastToolEdited_ = -1;
             saveSettings();
             if (result->task == Task::Search) progress_.value(1000);
             if (readyTools()) {
@@ -435,6 +437,7 @@ private:
     std::thread worker_;
     Cancel cancel_{false};
     StatusKind statusKind_ = StatusKind::Normal;
+    int lastToolEdited_ = -1;
     bool busy_ = false, closing_ = false, changing_ = false, confirmingClose_ = false;
 
     void loadSettings() {
@@ -459,6 +462,9 @@ private:
     }
     bool readyTools() const { return isFile(tools_[0]) && isFile(tools_[1]); }
     Tools enteredTools() { return {{pathValue(read(*this, IDC_FFMPEG)), pathValue(read(*this, IDC_FFPROBE))}}; }
+    int changedTool(const Tools& values) const {
+        return lastToolEdited_ >= 0 && !samePath(values[lastToolEdited_], tools_[lastToolEdited_]) ? lastToolEdited_ : -1;
+    }
     void tail(int id) {
         const auto length = static_cast<WPARAM>(GetDlgItem(id)->GetWindowTextLength());
         SendDlgItemMessage(id, EM_SETSEL, length, length);
@@ -595,6 +601,7 @@ private:
         }
     }
     void applyTools(const Tools& values, int selected) {
+        if (selected < 0) selected = changedTool(values);
         const auto current = tools_;
         begin(Task::Tools, L"正在验证工具路径…", true, [values, current, selected](Result& result, const Cancel& cancel) {
             result.tools = validateTools(values, current, cancel, selected);
@@ -606,8 +613,15 @@ private:
         if (MessageBox(L"要搜索已安装的 FFmpeg 和 FFprobe 吗？\n将检查 PATH、应用目录和常见安装位置。",
                        L"搜索 FFmpeg 工具", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1) != IDYES) return;
         const auto values = enteredTools();
-        begin(Task::Search, L"正在搜索 FFmpeg 工具…", true, [this, values](Result& result, const Cancel& cancel) {
-            const auto configured = startupTools(values, appDirectory(), cancel);
+        const auto current = tools_;
+        const int selected = changedTool(values);
+        begin(Task::Search, L"正在搜索 FFmpeg 工具…", true, [this, values, current, selected](Result& result, const Cancel& cancel) {
+            auto configured = values;
+            if (values != current) {
+                try { configured = validateTools(values, current, cancel, selected); }
+                catch (const Error&) { /* Search can still recover from invalid manually entered paths. */ }
+            }
+            configured = startupTools(configured, appDirectory(), cancel);
             result.tools = searchTools(configured, appDirectory(), cancel,
                 [this](const Text& text) { postStatus(text); }, [](double) {});
             result.probeHardware(cancel);

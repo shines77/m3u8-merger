@@ -9,7 +9,7 @@ Windows 桌面应用，提供 x86 和 x64 两种架构，使用 C++11、静态 M
 - 便携版提供 `dist/M3U8Merger-Portable-x86.exe` 与 `dist/M3U8Merger-Portable-x64.exe`，窗口标题会标明位数。32 位 Windows 使用 x86 应用和 x86 工具。64 位 Windows 可运行两个便携版，并调用系统支持的任一位数的 FFmpeg 和 FFprobe。把两个工具放到应用同一目录，或者在界面分别配置。 [Windows 跨位数进程调用](https://learn.microsoft.com/en-us/windows/win32/winprog64/interprocess-communication)
 - 全用户安装版为 `dist/M3U8Merger-Setup-x64.exe`。它使用同一个 x64 应用 EXE，附带 x64 FFmpeg 和 FFprobe。安装时通过 UAC 请求管理员权限，安装到 64 位 Program Files，并建立全用户开始菜单入口。应用以普通用户权限运行。
 
-启动时优先验证保存的工具路径。某项不可用时自动验证 EXE 旁边的同名文件，自动填写并保存可用路径。两项均可直接编辑后按 Enter 应用。配置和上次浏览目录保存在当前用户的 `%LOCALAPPDATA%\M3U8MergerCpp`。
+启动时优先验证保存的工具路径。某项不可用时自动验证 EXE 旁边的同名文件，自动填写并保存可用路径。选定新文件或直接编辑路径后按 Enter 应用时，若新目录也有可运行的另一工具，应用会同时切换并保存两者。没有可用的同目录工具时，可继续使用分开配置的路径。配置和上次浏览目录保存在当前用户的 `%LOCALAPPDATA%\M3U8MergerCpp`。
 
 ## 构建与验证
 
