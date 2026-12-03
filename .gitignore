@@ -106,11 +106,35 @@ data/
 # C++ build, local tools and release output
 /cpp/.build/
 /cpp/build/
+/cpp/build-*/
+/cpp/cmake-build-*/
+/cpp/out/
+/cpp/Debug/
+/cpp/Release/
+/cpp/RelWithDebInfo/
+/cpp/MinSizeRel/
 /cpp/dist/
-/cpp/.vs/
 /cpp/.deps/
-/cpp/ffmpeg.exe
-/cpp/ffprobe.exe
+/cpp/**/.vs/
+/cpp/**/CMakeFiles/
+/cpp/**/CMakeCache.txt
+/cpp/**/CMakeUserPresets.json
+/cpp/**/CTestTestfile.cmake
+/cpp/**/DartConfiguration.tcl
+/cpp/**/Testing/
+/cpp/**/cmake_install.cmake
+/cpp/**/compile_commands.json
+/cpp/**/*.sln
+/cpp/**/*.vcxproj
+/cpp/**/*.vcxproj.filters
+/cpp/**/*.vcxproj.user
+/cpp/**/*.obj
+/cpp/**/*.lib
+/cpp/**/*.pdb
+/cpp/**/*.ilk
+/cpp/**/*.res
+/cpp/**/*.exe
+/cpp/install/Output/
 
 # Nuxt.js build / generate output
 .nuxt
