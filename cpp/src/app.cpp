@@ -2,6 +2,8 @@
 #include <afxdlgs.h>
 #include <afxcmn.h>
 #include <shellapi.h>
+#include <uxtheme.h>
+#include <vssym32.h>
 #include <algorithm>
 #include <memory>
 #include <sstream>
@@ -128,18 +130,21 @@ private:
     }
 };
 
-enum class Task { Startup, Tools, Analyze, Export };
+enum class Task { Startup, Tools, Search, Analyze, Export };
 enum class StatusKind { Normal, Error, Export };
 struct Result {
     explicit Result(Task value) : task(value) {}
     Task task;
     bool cancelled = false;
-    Text error, output;
+    Text error, output, hardwareIssue;
     MediaInfo media;
     Segments segments;
     Tools tools{};
     HardwareEncoders hardware;
     std::unique_ptr<Analysis> analysis;
+    void probeHardware(const Cancel& cancel) {
+        hardware = detectHardwareEncoders(tools[0], cancel, &hardwareIssue);
+    }
 };
 using Work = std::function<void(Result&, const Cancel&)>;
 
@@ -157,34 +162,33 @@ protected:
         CPaintDC dc(this);
         CRect area;
         GetClientRect(&area);
-        dc.FillSolidRect(area, GetSysColor(COLOR_WINDOW));
-        auto fill = area;
-        fill.right = fill.left + area.Width() * position_ / 1000;
+        dc.FillSolidRect(area, GetSysColor(COLOR_BTNFACE));
+        CRect track(area);
+        if (const auto theme = OpenThemeData(m_hWnd, L"PROGRESS")) {
+            const int part = IsThemePartDefined(theme, PP_TRANSPARENTBAR, PBBS_NORMAL) ? PP_TRANSPARENTBAR : PP_BAR;
+            DrawThemeBackground(theme, dc.GetSafeHdc(), part, PBBS_NORMAL, &area, nullptr);
+            RECT content{};
+            if (SUCCEEDED(GetThemeBackgroundContentRect(theme, dc.GetSafeHdc(), part, PBBS_NORMAL, &area, &content)))
+                track = content;
+            CloseThemeData(theme);
+        }
+        auto fill = track;
+        fill.right = fill.left + track.Width() * position_ / 1000;
         dc.FillSolidRect(fill, GetSysColor(COLOR_HIGHLIGHT));
         CString label;
         label.Format(L"%d.%d %%", position_ / 10, position_ % 10);
-        CDC mask;
-        CBitmap bitmap;
-        CFont font;
-        const int height = -MulDiv(9, dc.GetDeviceCaps(LOGPIXELSY), 72);
-        if (!mask.CreateCompatibleDC(&dc) || !bitmap.CreateCompatibleBitmap(&dc, area.Width(), area.Height()) ||
-            !font.CreateFont(height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY, DEFAULT_PITCH, L"Segoe UI")) {
-            dc.SetBkMode(TRANSPARENT);
-            dc.SetTextColor(GetSysColor(COLOR_WINDOWTEXT));
+        dc.SetBkMode(TRANSPARENT);
+        if (const auto font = GetParent()->GetFont()) dc.SelectObject(font);
+        const int background = dc.SaveDC();
+        dc.ExcludeClipRect(fill);
+        dc.SetTextColor(GetSysColor(COLOR_BTNTEXT));
+        dc.DrawText(label, area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        dc.RestoreDC(background);
+        if (!fill.IsRectEmpty()) {
+            dc.IntersectClipRect(fill);
+            dc.SetTextColor(GetSysColor(COLOR_HIGHLIGHTTEXT));
             dc.DrawText(label, area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            return;
         }
-        const auto oldBitmap = mask.SelectObject(&bitmap);
-        const auto oldFont = mask.SelectObject(&font);
-        // Black mask pixels preserve the bar, and white glyph pixels invert it.
-        mask.FillSolidRect(area, RGB(0, 0, 0));
-        mask.SetBkMode(TRANSPARENT);
-        mask.SetTextColor(RGB(255, 255, 255));
-        mask.DrawText(label, area, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        dc.BitBlt(0, 0, area.Width(), area.Height(), &mask, 0, 0, SRCINVERT);
-        mask.SelectObject(oldFont);
-        mask.SelectObject(oldBitmap);
     }
     DECLARE_MESSAGE_MAP()
 private:
@@ -215,12 +219,12 @@ protected:
         setPath(IDC_FFMPEG, tools_[0]);
         setPath(IDC_FFPROBE, tools_[1]);
         changing_ = false;
-        combo(*this, IDC_MODE).AddString(L"原样封装");
+        combo(*this, IDC_MODE).AddString(L"原样封装（推荐）");
         combo(*this, IDC_MODE).AddString(L"转码为 H.264 / AAC");
         combo(*this, IDC_MODE).AddString(L"自定义转码参数");
-        combo(*this, IDC_MODE).SetCurSel(1);
+        combo(*this, IDC_MODE).SetCurSel(0);
         auto& presets = combo(*this, IDC_ENCODER_PRESET);
-        presets.AddString(L"自动");
+        presets.AddString(L"自动(veryfast)");
         for (const auto& preset : encoderPresets()) presets.AddString(preset.c_str());
         presets.SetCurSel(0);
         CRect modeBounds, buttonBounds;
@@ -257,8 +261,7 @@ protected:
         if (!changing_ && !busy_ && notification == EN_CHANGE) {
             if (id == IDC_SOURCE) {
                 clearAnalysis();
-                modeOverridden_ = false;
-                combo(*this, IDC_MODE).SetCurSel(1);
+                combo(*this, IDC_MODE).SetCurSel(0);
             }
             if (id == IDC_FFMPEG || id == IDC_FFPROBE) {
                 if (enteredTools() != tools_) status(L"按 Enter 应用工具路径，或点击「分析列表」。");
@@ -267,10 +270,7 @@ protected:
         }
         if (!busy_ && notification == CBN_SELCHANGE) {
             if (id == IDC_PROGRAM) showProgramDetails();
-            else if (id == IDC_MODE) {
-                modeOverridden_ = true;
-                suggest();
-            }
+            else if (id == IDC_MODE) suggest();
         }
         if (notification == BN_CLICKED) {
             try {
@@ -358,7 +358,7 @@ protected:
         const auto configured = tools_;
         begin(Task::Startup, L"正在检查工具配置…", true, [configured](Result& result, const Cancel& cancel) {
             result.tools = startupTools(configured, appDirectory(), cancel);
-            result.hardware = detectHardwareEncoders(result.tools[0], cancel);
+            result.probeHardware(cancel);
         });
         return 0;
     }
@@ -392,6 +392,7 @@ private:
         } else if (result->task == Task::Analyze) {
             analysis_ = std::move(result->analysis);
             showPrograms();
+            progress_.value(1000);
         } else if (result->task == Task::Export) {
             lastExport_ = result->output;
             status(L"已导出 “" + lastExport_ + L"”，合并了 " + result->segments.describe() + L"，" +
@@ -408,9 +409,14 @@ private:
             setPath(IDC_FFPROBE, tools_[1]);
             changing_ = false;
             saveSettings();
+            if (result->task == Task::Search) progress_.value(1000);
             if (readyTools()) {
                 if (isFile(pathValue(read(*this, IDC_SOURCE)))) analyze();
-                else status(L"FFmpeg 和 FFprobe 已就绪。请选择本地 M3U8 播放列表。");
+                else {
+                    Text message = L"FFmpeg 和 FFprobe 已就绪。请选择本地 M3U8 播放列表。";
+                    if (hardware_.empty() && !result->hardwareIssue.empty()) message += L"\r\n" + result->hardwareIssue;
+                    status(message);
+                }
             } else {
                 status(L"请输入缺少的工具路径，或使用「选择」和「搜索」。");
                 if (result->task == Task::Startup) search();
@@ -430,7 +436,6 @@ private:
     Cancel cancel_{false};
     StatusKind statusKind_ = StatusKind::Normal;
     bool busy_ = false, closing_ = false, changing_ = false, confirmingClose_ = false;
-    bool modeOverridden_ = false;
 
     void loadSettings() {
         if (!isFile(settingsFile_)) return;
@@ -547,6 +552,7 @@ private:
     }
     void clearAnalysis() {
         analysis_.reset();
+        progress_.value(0);
         combo(*this, IDC_PROGRAM).ResetContent();
         showWarning({});
         status(L"请选择本地 M3U8 播放列表，或输入路径后点击「分析列表」。");
@@ -592,7 +598,7 @@ private:
         const auto current = tools_;
         begin(Task::Tools, L"正在验证工具路径…", true, [values, current, selected](Result& result, const Cancel& cancel) {
             result.tools = validateTools(values, current, cancel, selected);
-            result.hardware = detectHardwareEncoders(result.tools[0], cancel);
+            result.probeHardware(cancel);
         });
     }
     void search() {
@@ -600,19 +606,17 @@ private:
         if (MessageBox(L"要搜索已安装的 FFmpeg 和 FFprobe 吗？\n将检查 PATH、应用目录和常见安装位置。",
                        L"搜索 FFmpeg 工具", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1) != IDYES) return;
         const auto values = enteredTools();
-        begin(Task::Tools, L"正在搜索媒体工具…", false, [this, values](Result& result, const Cancel& cancel) {
+        begin(Task::Search, L"正在搜索 FFmpeg 工具…", true, [this, values](Result& result, const Cancel& cancel) {
             const auto configured = startupTools(values, appDirectory(), cancel);
             result.tools = searchTools(configured, appDirectory(), cancel,
-                [this](const Text& text) { postStatus(text); },
-                [this](double value) { PostMessage(ProgressMessage, static_cast<WPARAM>(value * 10 + 0.5)); });
-            result.hardware = detectHardwareEncoders(result.tools[0], cancel);
+                [this](const Text& text) { postStatus(text); }, [](double) {});
+            result.probeHardware(cancel);
         });
     }
     void editSettings() {
         SettingsDialog dialog(this, custom_);
         if (dialog.DoModal() == IDOK) {
             custom_ = dialog.result;
-            modeOverridden_ = true;
             combo(*this, IDC_MODE).SetCurSel(2);
             suggest();
         }
@@ -645,8 +649,9 @@ private:
         const auto values = enteredTools();
         if (values != tools_) { applyTools(values, -1); return; }
         if (!readyTools()) { status(L"请先配置 FFmpeg 和 FFprobe。"); return; }
-        begin(Task::Analyze, L"正在分析播放列表…", true, [source, values](Result& result, const Cancel& cancel) {
-            result.analysis.reset(new Analysis(source, values, cancel));
+        begin(Task::Analyze, L"正在分析播放列表…", false, [this, source, values](Result& result, const Cancel& cancel) {
+            result.analysis.reset(new Analysis(source, values, cancel,
+                [this](double value) { PostMessage(ProgressMessage, static_cast<WPARAM>(value * 10 + 0.5)); }));
         });
     }
     void showPrograms() {
@@ -670,7 +675,6 @@ private:
         const auto selected = combo(*this, IDC_PROGRAM).GetCurSel();
         if (!analysis_ || selected < 0) return;
         const auto& program = analysis_->programs[selected];
-        if (!modeOverridden_) combo(*this, IDC_MODE).SetCurSel(program.isH264Aac() ? 0 : 1);
         suggest();
         const auto& segments = program.segments;
         status(L"分析完成，共 " + std::to_wstring(analysis_->programs.size()) + L" 个可选节目。\r\n节目 " +

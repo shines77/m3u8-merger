@@ -10,7 +10,7 @@ using Status = std::function<void(const Text&)>;
 using Progress = std::function<void(double)>;
 using HardwareEncoders = std::map<Text, Text>;
 const Args& encoderPresets();
-HardwareEncoders detectHardwareEncoders(const Text& ffmpeg, const Cancel&);
+HardwareEncoders detectHardwareEncoders(const Text& ffmpeg, const Cancel&, Text* issue = nullptr);
 Text toolName(size_t index);
 Tools validateTools(const Tools& entered, const Tools& saved, const Cancel&, int selected = -1);
 Tools startupTools(const Tools& configured, const Text& folder, const Cancel&);
@@ -41,7 +41,6 @@ struct Program {
     std::vector<Stream> streams;
     Segments segments;
     bool hasVideo() const;
-    bool isH264Aac() const;
 };
 struct Settings {
     Text video, audio, fps;
@@ -56,7 +55,7 @@ struct ExportOptions {
 
 class Analysis {
 public:
-    Analysis(const Text& source, const Tools&, const Cancel&);
+    Analysis(const Text& source, const Tools&, const Cancel&, const Progress& = {});
     Text exportMp4(const Text& output, size_t program, const Settings*, Collision, const Cancel&, const Status&,
                    const Progress&, MediaInfo* details = nullptr, const ExportOptions& = {});
     std::vector<Program> programs;

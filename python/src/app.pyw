@@ -11,7 +11,7 @@ import struct
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font, messagebox, ttk
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from ffmpeg_tools import TOOL_NAMES, configure_tools, existing_tools, load_tools, search_installations, startup_tools
@@ -21,9 +21,10 @@ from transcode import ENCODER_PRESETS, H264_AAC, TranscodeSettings
 from transcode_dialog import settings_dialog
 
 
-COPY_MODE = "原样封装"
+COPY_MODE = "原样封装（推荐）"
 PRESET_MODE = "转码为 H.264 / AAC"
 CUSTOM_MODE = "自定义转码参数"
+AUTO_PRESET = "自动(veryfast)"
 
 
 def application_directory():
@@ -108,13 +109,12 @@ class MergerWindow:
         self.source = tk.StringVar()
         self.destination = tk.StringVar()
         self.program = tk.StringVar()
-        self.mode = tk.StringVar(value=PRESET_MODE)
-        self.mode_overridden = False
+        self.mode = tk.StringVar(value=COPY_MODE)
         self.transcode_settings = TranscodeSettings()
         self.hardware = {}
         self.use_hardware = tk.BooleanVar(value=False)
-        self.preset = tk.StringVar(value="自动")
-        self.percent = tk.StringVar(value="0.0 %")
+        self.preset = tk.StringVar(value=AUTO_PRESET)
+        self.progress_value = 0.0
         self.export_duration = 0
         self.status = tk.StringVar(value="请选择本地 M3U8 播放列表。")
         self.warning = tk.StringVar()
@@ -180,11 +180,20 @@ class MergerWindow:
         bar_frame = ttk.Frame(progress)
         bar_frame.grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=(0, 6))
         self.bar = ttk.Progressbar(bar_frame, maximum=100)
-        self.bar.pack(fill="x")
-        self.percent_label = ttk.Label(bar_frame, textvariable=self.percent, anchor="center")
-        self.percent_label.place(relx=0.5, rely=0.5, anchor="center")
-        ttk.Label(progress, text="信息提示：").grid(row=1, column=0, sticky="ne")
+        bar_frame.configure(height=max(19, self.bar.winfo_reqheight()))
+        self.bar.place(relwidth=1, relheight=1)
         style = ttk.Style(root)
+        background = style.lookup("Horizontal.TProgressbar", "troughcolor") or root.cget("background")
+        border = style.lookup("Horizontal.TProgressbar", "bordercolor") or "#bcbcbc"
+        foreground = style.lookup("TLabel", "foreground") or "black"
+        self.progress_canvas = tk.Canvas(bar_frame, background=background, borderwidth=0, highlightthickness=1,
+                                         highlightbackground=border, highlightcolor=border)
+        self.progress_canvas.place(relwidth=1, relheight=1)
+        self.progress_fill = self.progress_canvas.create_rectangle(0, 0, 0, 0, fill="#84bff0", width=0)
+        self.progress_text = self.progress_canvas.create_text(0, 0, text="0.0 %", fill=foreground,
+                                                              font="TkDefaultFont")
+        self.progress_canvas.bind("<Configure>", lambda _: self.draw_progress())
+        ttk.Label(progress, text="信息提示：").grid(row=1, column=0, sticky="ne")
         style.configure("Error.TLabel", foreground="#c00000")
         style.configure("Export.TLabel", foreground="#0051b5")
         self.status_label = ttk.Label(progress, textvariable=self.status, width=1)
@@ -208,8 +217,11 @@ class MergerWindow:
         presets = ttk.Frame(footer)
         presets.grid(row=1, column=0, sticky="w", pady=(4, 0))
         ttk.Label(presets, text="编码预设：").pack(side="left")
-        self.preset_box = ttk.Combobox(presets, textvariable=self.preset, values=("自动", *ENCODER_PRESETS),
-                                       width=12, state="readonly")
+        combo_font = font.Font(root=root, font=style.lookup("TCombobox", "font") or "TkTextFont")
+        digit = max(1, combo_font.measure("0"))
+        longest = max(combo_font.measure(value) for value in (AUTO_PRESET, *ENCODER_PRESETS))
+        self.preset_box = ttk.Combobox(presets, textvariable=self.preset, values=(AUTO_PRESET, *ENCODER_PRESETS),
+                                      width=(longest + digit - 1) // digit, state="readonly")
         self.preset_box.pack(side="left")
         self.close_button = ttk.Button(footer, text="关闭窗口", command=self.request_close)
         self.close_button.grid(row=0, column=1, padx=(0, 6))
@@ -225,7 +237,6 @@ class MergerWindow:
         for field in self.tool_paths.values():
             field.trace_add("write", self.tool_path_changed)
         self.program_box.bind("<<ComboboxSelected>>", self.program_changed)
-        self.mode_box.bind("<<ComboboxSelected>>", self.mode_selected)
         self.source_entry.bind("<Return>", lambda _: self.analyze() if self.job is None else None)
         root.protocol("WM_DELETE_WINDOW", self.request_close)
         root.drop_target_register(DND_FILES)
@@ -238,7 +249,7 @@ class MergerWindow:
         if self.light:
             def work(job):
                 tools = startup_tools(self.tools, application_directory(), job, self.legacy_tool_directory())
-                return tools, detect_hardware_encoders(tools.get("ffmpeg"), job)
+                return tools, self.probe_hardware(tools.get("ffmpeg"), job)
 
             self.start_job("startup_tools", "正在检查工具配置和硬件编码支持…", work, animated=True)
         else:
@@ -246,10 +257,16 @@ class MergerWindow:
                 try:
                     ffmpeg, _ = find_tools()
                 except MergeError:
-                    return {}
-                return detect_hardware_encoders(ffmpeg, job)
+                    return {}, ""
+                return self.probe_hardware(ffmpeg, job)
 
             self.start_job("hardware", "正在检查硬件编码支持…", work, animated=True)
+
+    @staticmethod
+    def probe_hardware(ffmpeg, job):
+        issues = []
+        hardware = detect_hardware_encoders(ffmpeg, job, issues.append)
+        return hardware, issues[0] if issues and not hardware else ""
 
     def legacy_tool_directory(self):
         return None if getattr(sys, "frozen", False) else application_directory().parent
@@ -284,7 +301,7 @@ class MergerWindow:
         if self.job is None:
             def work(job):
                 tools = configure_tools(values, self.tools, job, selected)
-                return tools, detect_hardware_encoders(tools.get("ffmpeg"), job)
+                return tools, self.probe_hardware(tools.get("ffmpeg"), job)
 
             self.start_job("tools", "正在验证工具路径…", work, animated=True)
 
@@ -319,8 +336,8 @@ class MergerWindow:
                     application_directory(), current, job,
                     lambda index, total: self.events.put(("search_progress", (index, total))),
                 )
-                return tools, detect_hardware_encoders(tools.get("ffmpeg"), job)
-            self.start_job("tools", "正在搜索 FFmpeg…", work, animated=False)
+                return tools, self.probe_hardware(tools.get("ffmpeg"), job)
+            self.start_job("searched_tools", "正在搜索 FFmpeg…", work, animated=True)
         elif len(self.tools) < len(TOOL_NAMES):
             self.set_status("请输入缺少的工具路径，或点击「选择」。")
 
@@ -390,11 +407,7 @@ class MergerWindow:
         chosen = settings_dialog(self.root, self.transcode_settings)
         if chosen is not None:
             self.transcode_settings = chosen
-            self.mode_overridden = True
             self.mode.set(CUSTOM_MODE)
-
-    def mode_selected(self, _):
-        self.mode_overridden = True
 
     def active_settings(self):
         return {PRESET_MODE: H264_AAC, CUSTOM_MODE: self.transcode_settings}.get(self.mode.get())
@@ -418,8 +431,7 @@ class MergerWindow:
 
     def source_changed(self, *_):
         self.clear_analysis()
-        self.mode_overridden = False
-        self.mode.set(PRESET_MODE)
+        self.mode.set(COPY_MODE)
 
     def clear_analysis(self):
         if self.analysis:
@@ -437,12 +449,7 @@ class MergerWindow:
         if not self.analysis or selected < 0:
             return
         program = self.analysis.programs[selected]
-        if self.mode_overridden:
-            self.suggest_output()
-        else:
-            codecs = {(stream["codec_type"], stream.get("codec_name")) for stream in program["streams"]
-                      if stream["codec_type"] in {"video", "audio"}}
-            self.mode.set(COPY_MODE if codecs == {("video", "h264"), ("audio", "aac")} else PRESET_MODE)
+        self.suggest_output()
         segments = program["segments"]
         media = describe_media(
             segments.duration or self.analysis.duration,
@@ -496,7 +503,10 @@ class MergerWindow:
                 self.set_status("请先输入 FFmpeg 和 FFprobe 的路径，或使用「选择」和「搜索」。")
                 return
             tools = tuple(current[name] for name in TOOL_NAMES)
-        self.start_job("analyzed", "正在分析播放列表…", lambda job: Analysis(path, job, tools), animated=True)
+        def work(job):
+            return Analysis(path, job, tools, progress=lambda value: self.events.put(("analysis_progress", value)))
+
+        self.start_job("analyzed", "正在分析播放列表…", work, animated=False)
 
     def export(self, quick=False):
         value = self.destination.get().strip().strip('"')
@@ -554,17 +564,24 @@ class MergerWindow:
         messagebox.showerror(title, text, parent=self.root)
 
     def update_progress(self, value):
-        self.bar["value"] = value
-        self.percent.set(f"{value:.1f} %")
+        self.progress_value = value
+        self.draw_progress()
+
+    def draw_progress(self):
+        canvas = self.progress_canvas
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        canvas.coords(self.progress_fill, 1, 1, 1 + max(0, width - 2) * self.progress_value / 100, height - 1)
+        canvas.coords(self.progress_text, width / 2, height / 2)
+        canvas.itemconfigure(self.progress_text, text=f"{self.progress_value:.1f} %")
 
     def start_job(self, event, label, work, animated):
         job = self.job = Job()
         self.refresh_controls()
         self.set_status(label, "Export.TLabel" if event == "exported" else "TLabel")
-        self.bar.configure(mode="indeterminate" if animated else "determinate", value=0)
         self.update_progress(0)
         if animated:
-            self.percent_label.place_forget()
+            self.bar.configure(mode="indeterminate", value=0)
+            self.bar.tkraise()
             self.bar.start(15)
         self.root.update_idletasks()
 
@@ -591,11 +608,13 @@ class MergerWindow:
                 if not self.closing:
                     index, total = value
                     self.set_status(f"正在搜索 FFmpeg · 正在检查 {index}/{total} 个目录")
-                    self.update_progress(100 * index / total)
+                continue
+            if event == "analysis_progress":
+                self.update_progress(value)
                 continue
             if event == "progress":
                 if self.export_duration:
-                    self.update_progress(max(self.bar["value"], min(99.9, value / self.export_duration * 100)))
+                    self.update_progress(max(self.progress_value, min(99.9, value / self.export_duration * 100)))
                 continue
             self.job = None
             self.bar.stop()
@@ -604,10 +623,7 @@ class MergerWindow:
                     value.close()
                 self.close()
                 return
-            finished = event == "exported" or (event == "tools" and value[0])
-            self.bar.configure(mode="determinate")
-            self.percent_label.place(relx=0.5, rely=0.5, anchor="center")
-            self.update_progress(100 if finished else 0)
+            tk.Misc.tkraise(self.progress_canvas)  # Canvas.tkraise raises items within the canvas.
             if event == "analyzed":
                 self.analysis = value
                 self.program_box["values"] = [program_label(program) for program in value.programs]
@@ -619,10 +635,10 @@ class MergerWindow:
                 media = describe_media(**details, prefix="MP4 ")
                 self.set_status(f"已导出 “{self.last_export}”，合并了 {segments.describe()}，{media}", "Export.TLabel")
             elif event == "hardware":
-                self.hardware = value
-                self.set_status("请选择本地 M3U8 播放列表。")
-            elif event in {"tools", "startup_tools"}:
-                value, self.hardware = value
+                self.hardware, issue = value
+                self.set_status("请选择本地 M3U8 播放列表。" + (f"\n{issue}" if issue else ""))
+            elif event in {"tools", "startup_tools", "searched_tools"}:
+                value, (self.hardware, issue) = value
                 if not self.hardware:
                     self.use_hardware.set(False)
                 if value != self.tools and self.analysis:
@@ -644,11 +660,13 @@ class MergerWindow:
                 elif not self.closing and Path(self.source.get().strip().strip('"')).is_file():
                     self.analyze()
                 else:
-                    self.set_status("FFmpeg 和 FFprobe 已就绪。请选择本地 M3U8 播放列表。")
+                    self.set_status("FFmpeg 和 FFprobe 已就绪。请选择本地 M3U8 播放列表。" + (f"\n{issue}" if issue else ""))
             elif event == "cancelled":
                 self.set_status("操作已取消。")
             else:
                 self.report_error("处理失败", value)
+            if self.job is None:
+                self.update_progress(100 if event in {"exported", "analyzed", "searched_tools"} else 0)
             self.refresh_controls()
         self.poll_timer = self.root.after(80, self.poll)
 

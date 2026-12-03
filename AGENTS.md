@@ -47,3 +47,4 @@
 - C++ 发行提供 x86、x64 便携版和 x64 全用户安装版。安装版使用 Inno Setup 7，复用 x64 便携应用并附带独立的 x64 FFmpeg 和 FFprobe。本节取代前文仅构建 x86 和暂缓打包的约定。
 - 项目以根目录的 MIT License 开源。打包时随附项目许可证，并保留第三方组件的许可证和对应源码信息。项目地址为 GitHub 和 Gitee 的 `shines77/m3u8-merger`。
 - 根目录 README 汇总两版运行、构建和发行方式，先介绍 C++，再介绍 Python。两版各自保留 README。
+- 每次完成 C++ 改动后构建并验证 Win32 与 x64，更新 `cpp/dist/` 下同名的两个便携 EXE 供本地测试。安装版和 Python 发行包按用户指示打包。

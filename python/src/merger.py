@@ -412,7 +412,7 @@ def list_encoders(ffmpeg, job):
     return set(re.findall(r"^\s*[VA][A-Z.]{5}\s+(\S+)", output, re.MULTILINE))
 
 
-def detect_hardware_encoders(ffmpeg, job):
+def detect_hardware_encoders(ffmpeg, job, report_issue=None):
     if not ffmpeg:
         return {}
     try:
@@ -429,7 +429,12 @@ def detect_hardware_encoders(ffmpeg, job):
                 job.run([ffmpeg, "-hide_banner", "-v", "error", "-xerror", "-nostdin", "-f", "lavfi",
                          "-i", "color=size=640x360:rate=30,format=nv12", "-frames:v", "1", "-c:v", encoder,
                          "-b:v", "2M", "-f", "null", "-"])
-            except (OSError, MergeError):
+            except (OSError, MergeError) as exc:
+                if report_issue and encoder == "h264_nvenc":
+                    requirement = re.search(r"minimum required Nvidia driver for nvenc is ([0-9.]+)", str(exc), re.I)
+                    if requirement:
+                        report_issue(f"当前 FFmpeg 的 NVENC 需要 NVIDIA 驱动 {requirement[1]} 或更新版本，"
+                                     "可选择兼容当前驱动的 FFmpeg。")
                 continue
             hardware[codec] = encoder
             break
@@ -471,7 +476,7 @@ def publish_output(temporary, destination, overwrite, numbered):
 
 
 class Analysis:
-    def __init__(self, source, job, tools=None):
+    def __init__(self, source, job, tools=None, *, progress=lambda _: None):
         self.ffmpeg, self.ffprobe = tools if tools is not None else find_tools()
         self.source_rates = None
         self.sampled_rates = {}
@@ -481,6 +486,7 @@ class Analysis:
         try:
             playlist = Playlist(self.temp.name, job)
             self.prepared = playlist.prepare(source.resolve())
+            progress(20)
             self.probe_options = hls_input_options(self.ffprobe, self.prepared, job)
             preview_options = [*self.probe_options[:-1], preview_path(self.prepared)]
 
@@ -516,6 +522,7 @@ class Analysis:
                 program["segments"] = playlist.program_segments(self.prepared, program["program_id"])
             self.duration = (max(p["segments"].duration for p in self.programs)
                              or (probe_duration if not preview_ready else None))
+            progress(40)
             if self.duration and self.duration <= 60.000001:
                 try:
                     self.source_rates = self.sampled_rates = self.measure_rates(job, self.probe_options)
@@ -526,18 +533,20 @@ class Analysis:
                 windows = list(rate_windows(self.duration))
                 sample_options = [*self.probe_options[:-1], sample_path(self.prepared)]
                 totals, counts = defaultdict(int), defaultdict(int)
-                for start, length in windows:
+                for index, (start, length) in enumerate(windows, 1):
                     try:
                         playlist.prepare_sample(self.prepared, start, length, self.duration)
-                        for index, rate in self.measure_rates(job, sample_options, limit=length).items():
-                            totals[index] += rate
-                            counts[index] += 1
+                        for track, rate in self.measure_rates(job, sample_options, limit=length).items():
+                            totals[track] += rate
+                            counts[track] += 1
                     except MergeError:
-                        continue
+                        pass
+                    progress(40 + 55 * index / len(windows))
                 self.sampled_rates = {
                     index: round(total / len(windows)) for index, total in totals.items()
                     if counts[index] == len(windows)
                 }
+            progress(100)
         except BaseException:
             self.close()
             raise

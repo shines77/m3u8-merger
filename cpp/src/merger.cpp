@@ -489,7 +489,7 @@ const Args& encoderPresets() {
     return presets;
 }
 
-HardwareEncoders detectHardwareEncoders(const Text& ffmpeg, const Cancel& cancel) {
+HardwareEncoders detectHardwareEncoders(const Text& ffmpeg, const Cancel& cancel, Text* issue) {
     HardwareEncoders hardware;
     if (ffmpeg.empty()) return hardware;
     std::set<Text> encoders;
@@ -505,7 +505,15 @@ HardwareEncoders detectHardwareEncoders(const Text& ffmpeg, const Cancel& cancel
                     L"-b:v", L"2M", L"-f", L"null", L"-"}, cancel);
                 hardware.emplace(codec, encoder);
                 break;
-            } catch (const Error&) { /* A listed encoder may lack a usable device or driver. */ }
+            } catch (const Error& error) {
+                if (issue && encoder == L"h264_nvenc") {
+                    std::wsmatch version;
+                    const std::wregex requirement(L"minimum required Nvidia driver for nvenc is ([0-9.]+)", std::regex::icase);
+                    if (std::regex_search(error.message, version, requirement))
+                        *issue = L"当前 FFmpeg 的 NVENC 需要 NVIDIA 驱动 " + version[1].str() +
+                                 L" 或更新版本，可选择兼容当前驱动的 FFmpeg。";
+                }
+            }
         }
     }
     return hardware;
@@ -581,19 +589,6 @@ Tools searchTools(Tools configured, const Text& folder, const Cancel& cancel, co
 
 bool Program::hasVideo() const {
     return std::any_of(streams.begin(), streams.end(), [](const Stream& track) { return track.kind == L"video"; });
-}
-bool Program::isH264Aac() const {
-    bool video = false, audio = false;
-    for (const auto& track : streams) {
-        if (track.kind == L"video") {
-            if (track.codec != L"h264") return false;
-            video = true;
-        } else if (track.kind == L"audio") {
-            if (track.codec != L"aac") return false;
-            audio = true;
-        }
-    }
-    return video && audio;
 }
 void Segments::addPlaylist(const Segments& other) {
     count += other.count;
@@ -686,10 +681,11 @@ Text describeMedia(double duration, unsigned long long bytes, bool knownSize, co
     return summary + videoDetails + audioDetails;
 }
 
-Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel) : tools_(tools) {
+Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel, const Progress& progress) : tools_(tools) {
     Playlist playlist(scratch_.path, resources_, cancel);
     const auto prepared = playlist.prepare(fullPath(source));
     prepared_ = prepared;
+    if (progress) progress(20);
     probeInput_ = inputOptions(tools_[1], prepared, cancel);
     auto previewInput = probeInput_;
     previewInput.back() = previewPath(prepared);
@@ -720,6 +716,7 @@ Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel)
         duration = std::max(duration, program.segments.duration);
     }
     if (!duration && !previewReady) duration = probeDuration;
+    if (progress) progress(40);
     std::map<int, long long> rates;
     if (duration > 0 && duration <= 60.000001) {
         try {
@@ -732,6 +729,7 @@ Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel)
         auto sampleInput = probeInput_;
         sampleInput.back() = samplePath(prepared);
         std::map<int, std::pair<double, size_t>> totals;
+        size_t sampledCount = 0;
         for (const auto& window : windows) {
             try {
                 playlist.prepareSample(prepared, window, duration);
@@ -740,6 +738,8 @@ Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel)
                     ++totals[rate.first].second;
                 }
             } catch (const Error&) { /* An incomplete set falls back to the probe-reported rate. */ }
+            ++sampledCount;
+            if (progress) progress(40 + 55.0 * sampledCount / windows.size());
         }
         for (const auto& total : totals)
             if (total.second.second == windows.size())
@@ -752,6 +752,7 @@ Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel)
     discontinuous_ = playlist.discontinuous;
     if (playlist.snapshot) warning += L"播放列表尚未结束，导出当前本地快照。 ";
     if (playlist.partial) warning += L"低延迟 HLS 仅导出完整片段。";
+    if (progress) progress(100);
 }
 
 std::map<int, long long> Analysis::measureRates(const Cancel& cancel, const Args& input, double limit) {

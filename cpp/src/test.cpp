@@ -1,4 +1,5 @@
 #include "merger.h"
+#include <algorithm>
 #include <iostream>
 
 using namespace merger;
@@ -26,9 +27,13 @@ int wmain(int argc, wchar_t** argv) {
             throw Error{L"媒体时长或文件大小格式不正确。"};
         const auto audioOutput = join(output.path, L"index.mp4");
         writeFile(audioOutput, "original");
-        Analysis first(join(argv[1], L"video-01\\index.m3u8"), tools, cancel);
+        std::vector<double> analysisProgress;
+        Analysis first(join(argv[1], L"video-01\\index.m3u8"), tools, cancel,
+            [&](double value) { analysisProgress.push_back(value); });
         if (first.programs[0].hasVideo()) throw Error{L"video-01 应只有音频。"};
-        if (first.programs[0].isH264Aac()) throw Error{L"纯音频节目应使用预设默认模式。"};
+        if (analysisProgress.size() < 6 || analysisProgress.back() != 100 ||
+            !std::is_sorted(analysisProgress.begin(), analysisProgress.end()))
+            throw Error{L"分析进度未按阶段递增至 100%。"};
         const auto& firstSegments = first.programs[0].segments;
         if (firstSegments.count != 23 || firstSegments.tsCount != 23 || !firstSegments.bytes || firstSegments.duration < 68)
             throw Error{L"video-01 输入片段统计不正确。"};
@@ -47,7 +52,6 @@ int wmain(int argc, wchar_t** argv) {
         const auto videoOutput = join(output.path, L"index-h264.mp4");
         Analysis second(join(argv[1], L"video-02\\index.m3u8"), tools, cancel);
         const auto& secondProgram = second.programs[0];
-        if (secondProgram.isH264Aac()) throw Error{L"AV1 / AAC 节目应使用预设默认模式。"};
         const auto& secondSegments = secondProgram.segments;
         const auto sourceSummary = describeMedia(secondSegments.duration, secondSegments.bytes, true, secondProgram.streams);
         long long measuredVideoRate = 0;
@@ -63,14 +67,6 @@ int wmain(int argc, wchar_t** argv) {
         preset.audio = L"aac";
         MediaInfo videoDetails;
         second.exportMp4(videoOutput, 0, &preset, Collision::Exclusive, cancel, status, progress, &videoDetails);
-        Program h264Aac;
-        h264Aac.streams = videoDetails.streams;
-        if (!h264Aac.isH264Aac()) throw Error{L"H.264 / AAC 节目应使用原样封装默认模式。"};
-        Stream extraAudio;
-        extraAudio.kind = L"audio";
-        extraAudio.codec = L"mp3";
-        h264Aac.streams.push_back(extraAudio);
-        if (h264Aac.isH264Aac()) throw Error{L"存在其他音频编码时应使用预设默认模式。"};
         const auto info = runProcess({tools[1], L"-v", L"error", L"-show_entries",
             L"stream=codec_name,width,height,sample_rate,channels,avg_frame_rate:format=duration", L"-of", L"default", videoOutput}, cancel);
         const char* const presetFields[] = {"codec_name=h264", "codec_name=aac", "width=1920", "height=1080",

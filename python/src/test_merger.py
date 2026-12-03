@@ -34,8 +34,10 @@ class DiscontinuityTest(unittest.TestCase):
                 encoding="utf-8",
             )
             output = root / "result.mp4"
-            analysis = Analysis(source, Job())
+            progress = []
+            analysis = Analysis(source, Job(), progress=progress.append)
             try:
+                self.assertEqual(progress, [20, 40, 100])
                 program = analysis.programs[0]
                 self.assertEqual(program["segments"].describe(), "2 个 ts 文件")
                 self.assertEqual(program["segments"].size, sum((root / name).stat().st_size for name in ("first.ts", "second.ts")))
@@ -181,6 +183,15 @@ class TranscodeTest(unittest.TestCase):
         advertised = " V..... h264_nvenc NVIDIA\n V..... h264_qsv Intel\n V..... hevc_nvenc NVIDIA"
         with patch.object(job, "run", side_effect=[advertised, MergeError("no device"), "", MergeError("no device")]):
             self.assertEqual(detect_hardware_encoders("ffmpeg", job), {"h264": "h264_qsv"})
+
+    def test_nvenc_driver_mismatch_explains_why_hardware_is_unavailable(self):
+        job = Job()
+        issues = []
+        mismatch = MergeError("The minimum required Nvidia driver for nvenc is 610.00 or newer")
+        with patch.object(job, "run", side_effect=[" V..... h264_nvenc NVIDIA", mismatch]):
+            self.assertEqual(detect_hardware_encoders("ffmpeg", job, issues.append), {})
+        self.assertEqual(len(issues), 1)
+        self.assertIn("610.00", issues[0])
 
     def test_av1_encoder_banner_does_not_abort_export(self):
         try:
