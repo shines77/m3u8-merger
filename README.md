@@ -1,14 +1,117 @@
 # 本地 M3U8 转 MP4
 
-在 Windows 上将本地 HLS 播放列表导出为 MP4。两版可分析多画质、独立音轨和初始化段，支持原样封装、H.264 / AAC 预设、自定义转码、递增另存和打开输出文件夹。
+在 Windows 上按本地 HLS 播放列表的片段顺序导出 MP4。可分析多画质和独立音轨，支持原样封装、H.264 / AAC 预设、自定义转码和递增另存。片段和初始化段可以放在不同的子目录。
 
-| 版本 | 入口 | 发行方式 |
-|---|---|---|
-| Python | [运行和构建说明](python/README.md) | Tkinter 源码、Windows x64 完整版和轻量版 |
-| C++ | [运行和构建说明](cpp/README.md) | x86 和 x64 MFC 便携版、x64 全用户安装版（待打包） |
+- [C++ 版](#c-版) · [C++ 版 README](cpp/README.md)
+- [Python 版](#python-版) · [Python 版 README](python/README.md)
+- [导出和格式支持](#导出和格式支持)
 
-C++ 便携版使用本机 FFmpeg 和 FFprobe。全用户安装版使用与 x64 便携版相同的应用 EXE，并将两个 x64 工具放在应用目录。安装脚本位于 [cpp/install](cpp/install/)。
+## C++ 版
 
-两个本地示例位于 `samples/video-01` 和 `samples/video-02`。以各自的 `index.m3u8` 作为入口。
+使用 C++11、静态 MFC 和静态 MSVC 运行库。源码位于 [cpp/src](cpp/src/)，图标和 Windows 资源脚本位于 `cpp/src/res/`。应用通过外部进程调用 FFmpeg 和 FFprobe。
 
-Python 和 C++ 源码分别位于 [python/src](python/src/) 和 [cpp/src](cpp/src/)，资源位于各自的 `src/res/`。
+### 发行与运行
+
+- 便携版为 `cpp/dist/M3U8Merger-Portable-x86.exe` 和 `cpp/dist/M3U8Merger-Portable-x64.exe`。窗口标题会标明语言和位数。32 位 Windows 使用 x86 应用和 x86 工具。64 位 Windows 可以运行两个便携版，并调用系统支持的任一位数的 FFmpeg 和 FFprobe。 [Windows 跨位数进程调用](https://learn.microsoft.com/en-us/windows/win32/winprog64/interprocess-communication)
+- 全用户安装版计划发行 `cpp/dist/M3U8Merger-Setup-x64.exe`。它使用同一个 x64 便携应用 EXE，并把 x64 FFmpeg 和 FFprobe 放在应用旁边。安装时通过 UAC 请求管理员权限，安装到 64 位 Program Files，并建立全用户开始菜单入口。应用以普通用户权限运行。
+
+可把两个工具放到 EXE 旁边，或在界面分别配置。启动时先验证保存的路径，某项不可用时验证 EXE 同目录的同名工具，并自动填入和保存可用路径。也可直接编辑完整路径后按 Enter 应用。工具配置和上次浏览目录位于当前用户的 `%LOCALAPPDATA%\M3U8MergerCpp`。
+
+### 构建与验证
+
+使用带相应架构静态 MFC 的 Visual Studio 2015 或 2017，以及支持对应生成器的 CMake 3.x。便携版使用 CMake 3.31.10 和 Visual Studio 2017 15.9 构建。以下命令从仓库根目录执行。
+
+```powershell
+cmake -S cpp -B cpp/build/x86 -G "Visual Studio 15 2017" -A Win32
+cmake -S cpp -B cpp/build/x64 -G "Visual Studio 15 2017" -A x64
+cmake --build cpp/build/x86 --config Release
+cmake --build cpp/build/x64 --config Release
+
+$env:M3U8_TEST_FFMPEG_DIR = 'x86 FFmpeg 的 bin 目录'
+ctest --test-dir cpp/build/x86 -C Release --output-on-failure
+$env:M3U8_TEST_FFMPEG_DIR = 'x64 FFmpeg 的 bin 目录'
+ctest --test-dir cpp/build/x64 -C Release --output-on-failure
+
+New-Item -ItemType Directory -Force cpp/dist | Out-Null
+Copy-Item cpp/build/x86/Release/M3U8Merger.exe cpp/dist/M3U8Merger-Portable-x86.exe
+Copy-Item cpp/build/x64/Release/M3U8Merger.exe cpp/dist/M3U8Merger-Portable-x64.exe
+```
+
+使用 Visual Studio 2015 时，把生成器换为 `Visual Studio 14 2015`，并使用新的构建目录。测试用 `samples/video-01` 核验 AAC 源轨与递增保存，用 `samples/video-02` 核验 1080p H.264 / AAC 预设和 MPEG4 / MP3 自定义转码，并完整解码输出。测试文件写入临时目录。
+
+### 构建全用户安装包
+
+原 Win32 安装包由 Inno Setup 6.7.4 构建。现在的 [安装脚本](cpp/install/) 需要 Inno Setup 7 或更新版本以生成原生 x64 安装程序。当前阶段发布便携版，安装版待功能稳定后打包。 [Inno Setup 的 64 位安装说明](https://jrsoftware.org/inno-setup/documentation/topic_64bit.htm)
+
+发行安装版时，准备 x64 静态构建的 `ffmpeg.exe` 和 `ffprobe.exe`、该构建的许可证及对应源码地址。脚本检查应用和两个工具的 PE 架构均为 x64。
+
+```powershell
+$release = @{
+    FfmpegBin = 'x64 FFmpeg 的 bin 目录'
+    FfmpegLicense = '构建附带的 LICENSE.txt'
+    FfmpegSource = '此构建的对应源码和构建脚本地址'
+    Iscc = 'Inno Setup 的 ISCC.exe 路径'
+}
+.\cpp\install\release.ps1 @release
+```
+
+## Python 版
+
+使用 Tkinter，源码位于 [python/src](python/src/)，图标位于 `python/src/res/`。
+
+### 运行 Windows EXE
+
+- `python/dist/M3U8Merger.exe` 是 Windows x64 完整版，内含 Python、Tkinter、FFmpeg 和 FFprobe，无需安装运行环境或配置 `PATH`。
+- `python/dist/M3U8Merger-Lite.exe` 是 Windows x64 轻量版，使用外部 FFmpeg 和 FFprobe，无需安装 Python。启动时检查已保存的工具路径，某项缺失或无法运行时，先验证应用旁边的同名工具，再询问是否搜索应用目录、`PATH` 及 WinGet、Scoop、Chocolatey 等常见位置。可分别输入工具的完整路径后按 Enter 应用，或点击各自的「选择」。工具可以分开放置。另一项尚未设置时，应用尝试补全该目录中的工具，并保存可用的完整路径。
+
+两个 EXE 版本首次浏览都从各自的 EXE 目录打开。
+
+### 从源码启动
+
+安装带 Tkinter 的 Python 后，双击 `python/m3u8-merger.bat` 或 `python/m3u8-merger-lite.bat`。首次启动会创建项目本地的 `python/.venv` 并安装拖放依赖。 [Python 下载](https://www.python.org/downloads/windows/)
+
+将 FFmpeg 和 FFprobe 所在目录加入 `PATH`，或将两个 EXE 放在 `python/src/`。原有放在 `python/` 的工具也能使用。H.264 转码需要带 `libx264` 的构建。也可从仓库根目录直接运行源码。 [FFmpeg 下载](https://ffmpeg.org/download.html)
+
+```powershell
+python -m pip install -r python/requirements.txt
+python python/src/app.pyw
+python python/src/app.pyw --light
+```
+
+### 重新打包
+
+在 Windows x64 上准备带 Tkinter 的 64 位 Python。从仓库根目录运行以下命令。
+
+```powershell
+python -m pip install -r python/requirements-build.txt
+python python/src/build_windows.py
+python python/src/build_windows.py --light
+```
+
+完整版使用同一套静态 FFmpeg 构建。脚本检查源码目录、`python/` 和当前 `PATH`，也可使用 `--ffmpeg-dir` 指定含两个工具的 `bin` 目录。轻量版只需 Python 和打包依赖。生成的 EXE 位于 `python/dist/`。已有的完整版使用 Gyan FFmpeg 9.0.1 x64 full build，并内置该构建附带的许可证和说明。 [Windows 构建](https://github.com/GyanD/codexffmpeg/releases/tag/9.0.1) · [对应的 FFmpeg 源码](https://github.com/FFmpeg/FFmpeg/tree/bf1b838f2a)
+
+## 导出和格式支持
+
+### 使用步骤
+
+1. 拖入一个本地 `.m3u8` 或 `.m3u`，或点击「浏览」选择文件，应用会自动分析。也可以粘贴路径后点击「分析列表」。首次浏览从应用所在目录打开，之后记住上次选择的目录。
+2. 在「画质与轨道」选择节目。默认优先选分辨率最高的节目，同分辨率时优先选码率最高的节目。
+3. 默认使用「转码为 H.264 / AAC」。当前节目同时含有视频和音频，且视频轨均为 H.264、音频轨均为 AAC 时，默认切换为「原样封装」。手动选择的导出模式对当前播放列表继续有效。预设保留源帧率和采样率，以源平均码率为目标，音频使用双声道，已符合预设的轨道可直接封装。
+4. 「设置」可修改视频编码、分辨率、帧率、码率，以及音频编码、声道、采样率和比特率。「确定」保存到本次运行结束，「关闭」放弃本次修改。自定义分辨率需要正偶数，画面等比缩放并补黑边。
+5. 确认路径后点击「导出 MP4」。默认文件名按所选视频编码更新，如 `index-h264.mp4`。保留原编码或导出纯音频时默认使用 `index.mp4`。遇到同名文件时默认按 `index-001.mp4`、`index-002.mp4` 的顺序另存，也可覆盖或取消。取消或处理失败时会保留已有文件。
+6. 导出成功后，用「播放 MP4」在 Windows 默认播放器中打开文件，或点击输出文件栏的「打开文件夹」，用资源管理器查看输出目录。
+
+搜索工具、分析和导出等任务运行中，底部的「关闭窗口」按钮不可用。点击标题栏关闭按钮会提示确认，默认继续任务。进度条下方的信息自动换行，C++ 可滚动查看较长的信息。错误使用红色，导出使用蓝色。
+
+切换节目可查看各自的片段数、总时长、媒体片段大小和轨道参数。字节范围按实际范围长度计入，播放列表、密钥和独立初始化段不计入片段大小。导出后显示实际生成的 MP4 参数及文件大小。不足一分钟的时长以秒显示，有分钟或小时则显示为 `MM:SS` 或 `HH:MM:SS`。
+
+码率选项是编码目标，实测平均码率会随编码器和素材变化。可用编码器与参数组合由 FFmpeg 构建决定。
+
+### 格式与样例
+
+- 支持本地媒体列表、主列表、独立音轨、MPEG-TS、分片 MP4/CMAF、初始化段、字节范围、时间戳不连续标签和纯音频。按片段内容探测容器，因此文件后缀可以和容器不同。
+- 支持本地密钥的 AES-128。本地密钥的 SAMPLE-AES、可识别的媒体编码和 WebVTT 字幕依赖 FFmpeg 构建的支持。可识别的 WebVTT 字幕导出为 MP4 文本轨。
+- 未结束的本地列表导出当前快照，低延迟 HLS 只导出已有完整片段。远程资源、DRM、带缺口的列表和只含增量更新的列表需要先取得完整的离线素材。
+- 两个本地样例均以各自的 `index.m3u8` 为入口。使用 FFmpeg 9.0.1 验证了 `samples/video-01` 的 AAC 音频 MP4（约 68.5 秒）和 `samples/video-02` 的 1080p AV1 视频及 AAC 音频 MP4（约 44 秒）。
+
+格式参考 [RFC 8216](https://datatracker.ietf.org/doc/html/rfc8216) 和 [FFmpeg HLS 解复用器文档](https://ffmpeg.org/ffmpeg-formats.html#hls-1)。
