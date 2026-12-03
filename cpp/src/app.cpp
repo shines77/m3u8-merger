@@ -173,6 +173,16 @@ protected:
         ScreenToClient(&modeBounds);
         ScreenToClient(&buttonBounds);
         settingsButton->MoveWindow(buttonBounds.left, modeBounds.top, buttonBounds.Width(), modeBounds.Height());
+        // Align the actual pixel edges after dialog-unit rounding.
+        auto& programs = combo(*this, IDC_PROGRAM);
+        CRect programBounds, browseBounds, dropBounds;
+        programs.GetWindowRect(&programBounds);
+        GetDlgItem(IDC_BROWSE)->GetWindowRect(&browseBounds);
+        if (programBounds.right != browseBounds.right) {
+            programs.GetDroppedControlRect(&dropBounds);
+            programs.SetWindowPos(nullptr, 0, 0, browseBounds.right - programBounds.left, dropBounds.Height(),
+                                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         for (int id : {IDC_STATUS, IDC_WARNING})
             GetDlgItem(id)->ModifyStyle(WS_BORDER | WS_TABSTOP, 0);
         GetDlgItem(IDC_WARNING)->ShowWindow(SW_HIDE);
@@ -439,11 +449,37 @@ private:
         std::unique_ptr<Text> value(new Text(text));
         if (PostMessage(StatusMessage, 0, reinterpret_cast<LPARAM>(value.get()))) value.release();
     }
+    void showWarning(const Text& text) {
+        auto warning = GetDlgItem(IDC_WARNING);
+        warning->SetWindowText(text.c_str());
+        const bool visible = !text.empty();
+        if (((warning->GetStyle() & WS_VISIBLE) != 0) == visible) return;
+
+        CRect bounds;
+        warning->GetWindowRect(&bounds);
+        const int offset = visible ? bounds.Height() : -bounds.Height();
+        if (!visible) warning->ShowWindow(SW_HIDE);
+
+        const auto resizeFlags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+        GetWindowRect(&bounds);
+        SetWindowPos(nullptr, 0, 0, bounds.Width(), bounds.Height() + offset, resizeFlags);
+        auto group = GetDlgItem(IDC_PROGRESS_GROUP);
+        group->GetWindowRect(&bounds);
+        group->SetWindowPos(nullptr, 0, 0, bounds.Width(), bounds.Height() + offset, resizeFlags);
+        for (const auto id : {IDC_CLOSE_WINDOW, IDC_PLAY, IDC_EXPORT}) {
+            auto button = GetDlgItem(id);
+            button->GetWindowRect(&bounds);
+            ScreenToClient(&bounds);
+            bounds.OffsetRect(0, offset);
+            button->MoveWindow(&bounds);
+        }
+        if (visible) warning->ShowWindow(SW_SHOW);
+        Invalidate();
+    }
     void clearAnalysis() {
         analysis_.reset();
         combo(*this, IDC_PROGRAM).ResetContent();
-        SetDlgItemText(IDC_WARNING, L"");
-        GetDlgItem(IDC_WARNING)->ShowWindow(SW_HIDE);
+        showWarning({});
         status(L"请选择本地 M3U8 播放列表，或输入路径后点击「分析列表」。");
         controls();
     }
@@ -556,8 +592,7 @@ private:
             box.AddString(label.c_str());
         }
         box.SetCurSel(0);
-        SetDlgItemText(IDC_WARNING, analysis_->warning.c_str());
-        GetDlgItem(IDC_WARNING)->ShowWindow(analysis_->warning.empty() ? SW_HIDE : SW_SHOW);
+        showWarning(analysis_->warning);
         showProgramDetails();
     }
     void showProgramDetails() {

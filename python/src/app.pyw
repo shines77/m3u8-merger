@@ -1,6 +1,8 @@
 """Windows-friendly Tkinter entry point for the local HLS merger."""
 
 import argparse
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
@@ -26,6 +28,55 @@ CUSTOM_MODE = "自定义转码参数"
 
 def application_directory():
     return Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+
+
+def show_centered(root):
+    if os.name == "nt":
+        # Realize the decorated window without showing its initial position.
+        root.attributes("-alpha", 0.0)
+        root.deiconify()
+        root.update_idletasks()
+        try:
+            center_on_pointer_monitor(root)
+        finally:
+            root.attributes("-alpha", 1.0)
+    else:
+        root.update_idletasks()
+        x = max(0, (root.winfo_screenwidth() - root.winfo_reqwidth()) // 2)
+        y = max(0, (root.winfo_screenheight() - root.winfo_reqheight()) // 2)
+        root.geometry(f"+{x}+{y}")
+        root.deiconify()
+
+
+def center_on_pointer_monitor(root):
+    class MonitorInfo(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT), ("work", wintypes.RECT),
+                    ("flags", wintypes.DWORD)]
+
+    user32 = ctypes.WinDLL("user32")
+    user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    user32.GetAncestor.restype = wintypes.HWND
+    user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+    user32.MonitorFromPoint.restype = wintypes.HANDLE
+    user32.GetMonitorInfoW.argtypes = [wintypes.HANDLE, ctypes.POINTER(MonitorInfo)]
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, ctypes.c_int, wintypes.UINT]
+
+    point = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(point))
+    monitor = user32.MonitorFromPoint(point, 2)  # MONITOR_DEFAULTTONEAREST
+    info = MonitorInfo()
+    info.size = ctypes.sizeof(info)
+    window = user32.GetAncestor(root.winfo_id(), 2)  # GA_ROOT
+    bounds = wintypes.RECT()
+    if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)) or not user32.GetWindowRect(window, ctypes.byref(bounds)):
+        return
+    work = info.work
+    x = work.left + max(0, (work.right - work.left - (bounds.right - bounds.left)) // 2)
+    y = work.top + max(0, (work.bottom - work.top - (bounds.bottom - bounds.top)) // 2)
+    user32.SetWindowPos(window, None, x, y, 0, 0, 0x0015)  # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
 
 
 def program_label(program):
@@ -95,42 +146,50 @@ class MergerWindow:
         )
         self.scan_button = ttk.Button(form, text="分析列表", command=self.analyze)
         self.scan_button.grid(row=0, column=3, padx=(6, 0))
-        ttk.Label(form, text="画质与轨道：").grid(row=1, column=0, sticky="w", pady=7)
+        ttk.Label(form, text="画质与轨道：").grid(row=1, column=0, sticky="e", pady=7)
         self.program_box = ttk.Combobox(form, textvariable=self.program, state="disabled")
-        self.program_box.grid(row=1, column=1, sticky="ew", padx=(10, 6))
-        ttk.Label(form, text="导出模式：").grid(row=2, column=0, sticky="w", pady=7)
+        self.program_box.grid(row=1, column=1, columnspan=2, sticky="ew", padx=(6, 0))
+        ttk.Label(form, text="导出模式：").grid(row=2, column=0, sticky="e", pady=7)
         self.mode_box = ttk.Combobox(
             form, textvariable=self.mode, values=(COPY_MODE, PRESET_MODE, CUSTOM_MODE), state="readonly"
         )
-        self.mode_box.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(10, 0))
+        self.mode_box.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(6, 0))
         self.settings_button = ttk.Button(form, text="设置…", command=self.configure_transcode)
         self.settings_button.grid(row=2, column=3, padx=(6, 0))
         self.folder_button = ttk.Button(
             form, text="打开文件夹", command=lambda: self.open_export(folder=True), state="disabled",
         )
         self.folder_button.grid(row=3, column=3, padx=(6, 0))
+        field_groups = [form]
         if light:
             tools = ttk.LabelFrame(root, text="媒体工具", padding=(10, 2))
             tools.grid(row=1, column=0, sticky="ew", padx=12, pady=(8, 0))
             tools.columnconfigure(1, weight=1)
             self.add_tools_controls(tools)
+            field_groups.append(tools)
 
         progress = ttk.LabelFrame(root, text="转换进度", padding=(10, 8))
         progress.grid(row=2, column=0, sticky="ew", padx=12, pady=(8, 0))
         progress.columnconfigure(1, weight=1)
-        ttk.Label(progress, text="进度：").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        ttk.Label(progress, text="进度：").grid(row=0, column=0, sticky="e")
         self.bar = ttk.Progressbar(progress, maximum=100)
-        self.bar.grid(row=0, column=1, sticky="ew", pady=(0, 6))
-        ttk.Label(progress, text="信息提示：").grid(row=1, column=0, sticky="nw", padx=(0, 10))
+        self.bar.grid(row=0, column=1, sticky="ew", padx=(6, 0), pady=(0, 6))
+        ttk.Label(progress, text="信息提示：").grid(row=1, column=0, sticky="ne")
         style = ttk.Style(root)
         style.configure("Error.TLabel", foreground="#c00000")
         style.configure("Export.TLabel", foreground="#0051b5")
         self.status_label = ttk.Label(progress, textvariable=self.status, width=1)
-        self.status_label.grid(row=1, column=1, sticky="ew")
+        self.status_label.grid(row=1, column=1, sticky="ew", padx=(6, 0))
         warning_label = ttk.Label(progress, textvariable=self.warning, width=1)
-        warning_label.grid(row=2, column=1, sticky="ew")
+        warning_label.grid(row=2, column=1, sticky="ew", padx=(6, 0))
         for label in (self.status_label, warning_label):
             label.bind("<Configure>", lambda event: event.widget.configure(wraplength=event.width))
+        field_groups.append(progress)
+        caption_width = max(
+            child.winfo_reqwidth() for group in field_groups for child in group.grid_slaves(column=0)
+        )
+        for group in field_groups:
+            group.columnconfigure(0, minsize=caption_width)
 
         footer = ttk.Frame(root, padding=(12, 8, 12, 12))
         footer.grid(row=3, column=0, sticky="ew")
@@ -234,12 +293,14 @@ class MergerWindow:
             self.set_status("请输入缺少的工具路径，或点击「选择」。")
 
     def path_field(self, form, row, caption, value, command, *, button_text="浏览…", show_tail=False):
-        ttk.Label(form, text=caption + "：").grid(row=row, column=0, sticky="w", pady=7)
+        ttk.Label(form, text=caption + "：").grid(row=row, column=0, sticky="e", pady=7)
         entry = ttk.Entry(form, textvariable=value)
-        entry.grid(row=row, column=1, sticky="ew", padx=(10, 6))
+        entry.grid(row=row, column=1, sticky="ew", padx=(6, 6))
         if show_tail:
             entry.bind("<FocusOut>", lambda _: entry.xview_moveto(1.0))
-            entry.bind("<Configure>", lambda _: entry.xview_moveto(1.0) if self.root.focus_get() != entry else None)
+            entry.bind(
+                "<Configure>", lambda _: entry.xview_moveto(1.0) if str(entry.tk.call("focus")) != str(entry) else None,
+            )
         button = ttk.Button(form, text=button_text, command=command)
         button.grid(row=row, column=2)
         return entry, button
@@ -571,5 +632,7 @@ if __name__ == "__main__":
         parser.add_argument("--light", action="store_true", help="验证使用外部工具的轻量版界面")
         light = parser.parse_args().light
     root = TkinterDnD.Tk()
+    root.withdraw()
     MergerWindow(root, light=light)
+    show_centered(root)
     root.mainloop()
