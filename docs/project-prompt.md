@@ -712,5 +712,28 @@ Python 和 C++ 已同步。启动时，以及每次应用搜索到的 FFmpeg 后
 ## Me
 
 ```text
+根据项目目前的最新情况，更新 AGENTS.md 和 README.md，同时提供英文版 README_en.md，中英文版互做链接，C++ 和 Python 目录下的 README.md 类似的，也提供英文版。根目录下的 README.md 最后面提供一段感谢声明，包括但不局限于对 FFMpeg 等开源项目的感谢。
+```
+
+## AI
+
+已按 `v1.0.0` 更新 [AGENTS.md](AGENTS.md)，保留原有约定，并补充当前发行、构建和验证流程。
+
+三组 README 均已补齐英文版，并建立双向链接。
+
+| 文档 | 简体中文 | English |
+| --- | --- | --- |
+| 项目总览 | [README.md](README.md) | [README_en.md](README_en.md) |
+| C++ | [README.md](cpp/README.md) | [README_en.md](cpp/README_en.md) |
+| Python | [README.md](python/README.md) | [README_en.md](python/README_en.md) |
+
+文档已同步发行文件、硬件加速默认行为和两个样例的验证结果。根目录两份 README 均以致谢结尾，感谢 FFmpeg 等上游项目，以及参与测试和反馈的贡献者。
+
+已核对 40 处内部链接和章节锚点。文档提交为 `c17c21b`，`v1.0.0` 标签仍指向原打包提交。
+
+## Me
+
+```text
 
 ```
+
