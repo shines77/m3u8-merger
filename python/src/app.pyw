@@ -14,7 +14,7 @@ import tkinter as tk
 from tkinter import filedialog, font, messagebox, ttk
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
-from ffmpeg_tools import TOOL_NAMES, configure_tools, existing_tools, load_tools, search_installations, startup_tools
+from ffmpeg_tools import TOOL_NAMES, configure_tools, existing_tools, load_tools, search_installations, startup_tools, tool_versions
 from media_summary import describe_media
 from merger import Analysis, Cancelled, Job, MergeError, detect_hardware_encoders, find_tools
 from transcode import ENCODER_PRESETS, H264_AAC, TranscodeSettings
@@ -250,7 +250,7 @@ class MergerWindow:
         if self.light:
             def work(job):
                 tools = startup_tools(self.tools, application_directory(), job, self.legacy_tool_directory())
-                return tools, self.probe_hardware(tools.get("ffmpeg"), job)
+                return self.inspect_external_tools(tools, job)
 
             self.start_job("startup_tools", "正在检查工具配置和硬件编码支持…", work, animated=True)
         else:
@@ -268,6 +268,9 @@ class MergerWindow:
         issues = []
         hardware = detect_hardware_encoders(ffmpeg, job, issues.append)
         return hardware, issues[0] if issues and not hardware else ""
+
+    def inspect_external_tools(self, tools, job):
+        return tools, tool_versions(tools, job), self.probe_hardware(tools.get("ffmpeg"), job)
 
     def legacy_tool_directory(self):
         return None if getattr(sys, "frozen", False) else application_directory().parent
@@ -304,7 +307,7 @@ class MergerWindow:
             selected = selected or self.changed_tool(values)
             def work(job):
                 tools = configure_tools(values, self.tools, job, selected)
-                return tools, self.probe_hardware(tools.get("ffmpeg"), job)
+                return self.inspect_external_tools(tools, job)
 
             self.start_job("tools", "正在验证工具路径…", work, animated=True)
 
@@ -339,12 +342,17 @@ class MergerWindow:
             selected = self.changed_tool(values)
 
             def work(job):
-                current = configure_tools(values, self.tools, job, selected) if values != self.tools else self.tools
+                current = values
+                if values != self.tools:
+                    try:
+                        current = configure_tools(values, self.tools, job, selected)
+                    except (MergeError, OSError):
+                        pass  # Search can recover from invalid manually entered paths.
                 tools = search_installations(
                     application_directory(), current, job,
                     lambda index, total: self.events.put(("search_progress", (index, total))),
                 )
-                return tools, self.probe_hardware(tools.get("ffmpeg"), job)
+                return self.inspect_external_tools(tools, job)
             self.start_job("searched_tools", "正在搜索 FFmpeg…", work, animated=True)
         elif len(self.tools) < len(TOOL_NAMES):
             self.set_status("请输入缺少的工具路径，或点击「选择」。")
@@ -452,7 +460,7 @@ class MergerWindow:
         self.set_status("请选择本地 M3U8 播放列表，或输入路径后点击「分析列表」。")
         self.refresh_controls()
 
-    def program_changed(self, *_):
+    def program_changed(self, *_, tool_notice=""):
         selected = self.program_box.current()
         if not self.analysis or selected < 0:
             return
@@ -463,8 +471,9 @@ class MergerWindow:
             segments.duration or self.analysis.duration,
             segments.size if segments.count else None, program["streams"], self.analysis.sampled_rates,
         )
+        prefix = f"{tool_notice}\n" if tool_notice else ""
         self.set_status(
-            f"分析完成，共 {len(self.analysis.programs)} 个可选节目。\n"
+            f"{prefix}分析完成，共 {len(self.analysis.programs)} 个可选节目。\n"
             f"节目 {program['program_id'] + 1}：一共 {segments.describe()}，{media}"
         )
 
@@ -493,7 +502,7 @@ class MergerWindow:
         hardware_ready = self.hardware and self.job is None and entered.get("ffmpeg") == self.tools.get("ffmpeg")
         self.hardware_box["state"] = "normal" if hardware_ready else "disabled"
 
-    def analyze(self):
+    def analyze(self, tool_notice=""):
         path = Path(self.source.get().strip().strip('"'))
         if not path.is_file():
             self.report_error("无法分析", "请选择存在的播放列表文件。")
@@ -512,7 +521,8 @@ class MergerWindow:
                 return
             tools = tuple(current[name] for name in TOOL_NAMES)
         def work(job):
-            return Analysis(path, job, tools, progress=lambda value: self.events.put(("analysis_progress", value)))
+            analysis = Analysis(path, job, tools, progress=lambda value: self.events.put(("analysis_progress", value)))
+            return analysis, tool_notice
 
         self.start_job("analyzed", "正在分析播放列表…", work, animated=False)
 
@@ -629,16 +639,16 @@ class MergerWindow:
             self.bar.stop()
             if self.closing:
                 if event == "analyzed":
-                    value.close()
+                    value[0].close()
                 self.close()
                 return
             tk.Misc.tkraise(self.progress_canvas)  # Canvas.tkraise raises items within the canvas.
             if event == "analyzed":
-                self.analysis = value
-                self.program_box["values"] = [program_label(program) for program in value.programs]
+                self.analysis, tool_notice = value
+                self.program_box["values"] = [program_label(program) for program in self.analysis.programs]
                 self.program_box.current(0)
-                self.warning.set("\n".join(value.warnings))
-                self.program_changed()
+                self.warning.set("\n".join(self.analysis.warnings))
+                self.program_changed(tool_notice=tool_notice)
             elif event == "exported":
                 self.last_export, details, segments = value
                 media = describe_media(**details, prefix="MP4 ")
@@ -647,7 +657,7 @@ class MergerWindow:
                 self.hardware, issue = value
                 self.set_status("请选择本地 M3U8 播放列表。" + (f"\n{issue}" if issue else ""))
             elif event in {"tools", "startup_tools", "searched_tools"}:
-                value, (self.hardware, issue) = value
+                value, versions, (self.hardware, issue) = value
                 if not self.hardware:
                     self.use_hardware.set(False)
                 if value != self.tools and self.analysis:
@@ -667,10 +677,18 @@ class MergerWindow:
                     self.set_status(f"请输入 {' 和 '.join(missing)} 的路径，或点击「选择」。")
                     if event == "startup_tools" and not self.closing:
                         self.startup_prompt = self.root.after_idle(self.search_tools)
-                elif not self.closing and Path(self.source.get().strip().strip('"')).is_file():
-                    self.analyze()
                 else:
-                    self.set_status("FFmpeg 和 FFprobe 已就绪。请选择本地 M3U8 播放列表。" + (f"\n{issue}" if issue else ""))
+                    has_source = Path(self.source.get().strip().strip('"')).is_file()
+                    message = "FFmpeg 和 FFprobe 已就绪。"
+                    if not has_source:
+                        message += "请选择本地 M3U8 播放列表。"
+                    message += f"\nFFmpeg 版本：{versions['ffmpeg']}    FFprobe 版本：{versions['ffprobe']}"
+                    if issue:
+                        message += f"\n{issue}"
+                    if has_source:
+                        self.analyze(message if event == "searched_tools" else "")
+                    else:
+                        self.set_status(message)
             elif event == "cancelled":
                 self.set_status("操作已取消。")
             else:

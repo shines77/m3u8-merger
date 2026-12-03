@@ -22,13 +22,19 @@ Text pathText(Text value) {
     if (value.size() >= 2 && value.front() == L'"' && value.back() == L'"') value = value.substr(1, value.size() - 2);
     return value;
 }
+Text readToolVersion(size_t index, const Text& path, const Cancel& cancel) {
+    std::istringstream output(runProcess({path, L"-version"}, cancel));
+    std::string name, label, version;
+    if (!(output >> name >> label >> version) || name != utf8(toolName(index)) || label != "version")
+        throw Error{L"无法验证 " + path};
+    return wide(version);
+}
 Text validateTool(size_t index, const Text& input, const Cancel& cancel) {
     if (input.empty()) throw Error{L"请指定 " + toolName(index) + L".exe"};
     const auto path = fullPath(pathText(input));
     if (!isFile(path) || !samePath(filename(path), toolName(index) + L".exe"))
         throw Error{L"请选择有效的 " + toolName(index) + L".exe 文件。"};
-    if (runProcess({path, L"-version"}, cancel).find(utf8(toolName(index)) + " version ") != 0)
-        throw Error{L"无法验证 " + path};
+    readToolVersion(index, path, cancel);
     return path;
 }
 Text tryTool(size_t index, const Text& path, const Cancel& cancel) {
@@ -553,6 +559,15 @@ HardwareEncoders detectHardwareEncoders(const Text& ffmpeg, const Cancel& cancel
 }
 
 Text toolName(size_t index) { return index ? L"ffprobe" : L"ffmpeg"; }
+Tools toolVersions(const Tools& tools, const Cancel& cancel) {
+    Tools versions{};
+    for (size_t i = 0; i < tools.size(); ++i) {
+        if (tools[i].empty()) continue;
+        try { versions[i] = readToolVersion(i, tools[i], cancel); }
+        catch (const Error&) { versions[i] = L"未知"; }
+    }
+    return versions;
+}
 Tools validateTools(const Tools& entered, const Tools& saved, const Cancel& cancel, int selected) {
     Tools result{};
     const auto enteredPath = [&](size_t index) {
@@ -596,9 +611,13 @@ Tools startupTools(const Tools& configured, const Text& folder, const Cancel& ca
     return result;
 }
 Tools searchTools(Tools configured, const Text& folder, const Cancel& cancel, const Status& status, const Progress& progress) {
-    if (complete(configured)) return configured;
-    Args candidates{folder};
+    for (size_t i = 0; i < configured.size(); ++i) configured[i] = tryTool(i, configured[i], cancel);
+    if (complete(configured) && samePath(parent(configured[0]), parent(configured[1]))) return configured;
+    Args candidates;
     auto add = [&](const Text& value) { if (!value.empty()) candidates.push_back(value); };
+    for (const auto& path : configured) if (!path.empty()) add(parent(path));
+    add(folder);
+    for (const auto& bundled : directories(join(folder, L"ffmpeg*"))) add(bundled);
     Text candidate;
     std::wistringstream path(environment(L"PATH"));
     while (std::getline(path, candidate, L';')) add(pathText(candidate));
@@ -619,20 +638,31 @@ Tools searchTools(Tools configured, const Text& folder, const Cancel& cancel, co
         for (const auto& version : directories(join(package, L"tools\\*"))) add(version);
     add(join(environment(L"SystemDrive") + L"\\", L"ffmpeg"));
     std::set<Text> visited;
-    for (size_t i = 0; i < candidates.size() && !complete(configured); ++i) {
+    Args locations;
+    for (const auto& candidate : candidates) {
         check(cancel);
-        const auto& location = candidates[i];
-        if (PathIsRelativeW(location.c_str()) || !visited.insert(lower(location)).second) continue;
-        status(L"正在搜索 FFmpeg / FFprobe（" + std::to_wstring(i + 1) + L"/" + std::to_wstring(candidates.size()) + L"）");
-        progress(100.0 * (i + 1) / candidates.size());
-        for (size_t tool = 0; tool < configured.size(); ++tool) {
-            if (!configured[tool].empty()) continue;
-            const auto file = toolName(tool) + L".exe";
-            configured[tool] = tryTool(tool, join(location, file), cancel);
-            if (configured[tool].empty()) configured[tool] = tryTool(tool, join(location, L"bin\\" + file), cancel);
+        if (PathIsRelativeW(candidate.c_str())) continue;
+        for (const auto& directory : {candidate, join(candidate, L"bin")}) {
+            if (!isDirectory(directory)) continue;
+            const auto path = fullPath(directory);
+            if (visited.insert(lower(path)).second) locations.push_back(path);
         }
     }
-    return configured;
+    auto fallback = configured;
+    for (size_t i = 0; i < locations.size(); ++i) {
+        check(cancel);
+        const auto& location = locations[i];
+        status(L"正在搜索 FFmpeg / FFprobe（" + std::to_wstring(i + 1) + L"/" + std::to_wstring(locations.size()) + L"）");
+        progress(100.0 * (i + 1) / locations.size());
+        Tools pair{};
+        for (size_t tool = 0; tool < configured.size(); ++tool) {
+            const auto path = join(location, toolName(tool) + L".exe");
+            pair[tool] = samePath(configured[tool], path) ? configured[tool] : tryTool(tool, path, cancel);
+            if (fallback[tool].empty()) fallback[tool] = pair[tool];
+        }
+        if (complete(pair)) return pair;
+    }
+    return fallback;
 }
 
 bool Program::hasVideo() const {
@@ -667,8 +697,8 @@ Text sizeText(unsigned long long bytes) {
         return digits + L" Bytes";
     }
     const wchar_t* units[] = {L"KB", L"MB", L"GB", L"TB", L"PB"};
-    unsigned long long scale = 1000;
-    for (size_t index = 0; ; ++index, scale *= 1000) {
+    unsigned long long scale = 1024;
+    for (size_t index = 0; ; ++index, scale *= 1024) {
         const auto hundredths = (bytes / scale) * 100 + ((bytes % scale) * 100 + scale / 2) / scale;
         if (hundredths < 100000 || index == 4) {
             std::wostringstream text;

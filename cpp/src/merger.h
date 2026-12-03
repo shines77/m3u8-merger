@@ -12,6 +12,7 @@ using HardwareEncoders = std::map<Text, Text>;
 const Args& encoderPresets();
 HardwareEncoders detectHardwareEncoders(const Text& ffmpeg, const Cancel&, Text* issue = nullptr);
 Text toolName(size_t index);
+Tools toolVersions(const Tools&, const Cancel&);
 Tools validateTools(const Tools& entered, const Tools& saved, const Cancel&, int selected = -1);
 Tools startupTools(const Tools& configured, const Text& folder, const Cancel&);
 Tools searchTools(Tools configured, const Text& folder, const Cancel&, const Status&, const Progress&);

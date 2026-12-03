@@ -136,13 +136,14 @@ struct Result {
     explicit Result(Task value) : task(value) {}
     Task task;
     bool cancelled = false;
-    Text error, output, hardwareIssue;
+    Text error, output, hardwareIssue, analysisNotice;
     MediaInfo media;
     Segments segments;
-    Tools tools{};
+    Tools tools{}, versions{};
     HardwareEncoders hardware;
     std::unique_ptr<Analysis> analysis;
-    void probeHardware(const Cancel& cancel) {
+    void inspectTools(const Cancel& cancel) {
+        versions = toolVersions(tools, cancel);
         hardware = detectHardwareEncoders(tools[0], cancel, &hardwareIssue);
     }
 };
@@ -359,7 +360,7 @@ protected:
         const auto configured = tools_;
         begin(Task::Startup, L"正在检查工具配置…", true, [configured](Result& result, const Cancel& cancel) {
             result.tools = startupTools(configured, appDirectory(), cancel);
-            result.probeHardware(cancel);
+            result.inspectTools(cancel);
         });
         return 0;
     }
@@ -392,7 +393,7 @@ private:
             reportError(L"处理失败", result->error);
         } else if (result->task == Task::Analyze) {
             analysis_ = std::move(result->analysis);
-            showPrograms();
+            showPrograms(result->analysisNotice);
             progress_.value(1000);
         } else if (result->task == Task::Export) {
             lastExport_ = result->output;
@@ -413,12 +414,13 @@ private:
             saveSettings();
             if (result->task == Task::Search) progress_.value(1000);
             if (readyTools()) {
-                if (isFile(pathValue(read(*this, IDC_SOURCE)))) analyze();
-                else {
-                    Text message = L"FFmpeg 和 FFprobe 已就绪。请选择本地 M3U8 播放列表。";
-                    if (hardware_.empty() && !result->hardwareIssue.empty()) message += L"\r\n" + result->hardwareIssue;
-                    status(message);
-                }
+                const bool hasSource = isFile(pathValue(read(*this, IDC_SOURCE)));
+                Text message = L"FFmpeg 和 FFprobe 已就绪。";
+                if (!hasSource) message += L"请选择本地 M3U8 播放列表。";
+                message += L"\r\nFFmpeg 版本：" + result->versions[0] + L"    FFprobe 版本：" + result->versions[1];
+                if (hardware_.empty() && !result->hardwareIssue.empty()) message += L"\r\n" + result->hardwareIssue;
+                if (hasSource) analyze(result->task == Task::Search ? message : Text{});
+                else status(message);
             } else {
                 status(L"请输入缺少的工具路径，或使用「选择」和「搜索」。");
                 if (result->task == Task::Startup) search();
@@ -605,7 +607,7 @@ private:
         const auto current = tools_;
         begin(Task::Tools, L"正在验证工具路径…", true, [values, current, selected](Result& result, const Cancel& cancel) {
             result.tools = validateTools(values, current, cancel, selected);
-            result.probeHardware(cancel);
+            result.inspectTools(cancel);
         });
     }
     void search() {
@@ -621,10 +623,9 @@ private:
                 try { configured = validateTools(values, current, cancel, selected); }
                 catch (const Error&) { /* Search can still recover from invalid manually entered paths. */ }
             }
-            configured = startupTools(configured, appDirectory(), cancel);
             result.tools = searchTools(configured, appDirectory(), cancel,
                 [this](const Text& text) { postStatus(text); }, [](double) {});
-            result.probeHardware(cancel);
+            result.inspectTools(cancel);
         });
     }
     void editSettings() {
@@ -652,7 +653,7 @@ private:
         suggested_ = join(parent(source), stem(source) + (codec.empty() ? Text{} : L"-" + codec) + L".mp4");
         setPath(IDC_OUTPUT, suggested_);
     }
-    void analyze() {
+    void analyze(const Text& toolNotice = {}) {
         const auto source = pathValue(read(*this, IDC_SOURCE));
         if (!isFile(source)) {
             reportError(L"无法分析", L"请选择存在的播放列表文件。");
@@ -663,12 +664,13 @@ private:
         const auto values = enteredTools();
         if (values != tools_) { applyTools(values, -1); return; }
         if (!readyTools()) { status(L"请先配置 FFmpeg 和 FFprobe。"); return; }
-        begin(Task::Analyze, L"正在分析播放列表…", false, [this, source, values](Result& result, const Cancel& cancel) {
+        begin(Task::Analyze, L"正在分析播放列表…", false, [this, source, values, toolNotice](Result& result, const Cancel& cancel) {
+            result.analysisNotice = toolNotice;
             result.analysis.reset(new Analysis(source, values, cancel,
                 [this](double value) { PostMessage(ProgressMessage, static_cast<WPARAM>(value * 10 + 0.5)); }));
         });
     }
-    void showPrograms() {
+    void showPrograms(const Text& toolNotice) {
         auto& box = combo(*this, IDC_PROGRAM);
         box.ResetContent();
         for (const auto& program : analysis_->programs) {
@@ -683,15 +685,16 @@ private:
         }
         box.SetCurSel(0);
         showWarning(analysis_->warning);
-        showProgramDetails();
+        showProgramDetails(toolNotice);
     }
-    void showProgramDetails() {
+    void showProgramDetails(const Text& toolNotice = {}) {
         const auto selected = combo(*this, IDC_PROGRAM).GetCurSel();
         if (!analysis_ || selected < 0) return;
         const auto& program = analysis_->programs[selected];
         suggest();
         const auto& segments = program.segments;
-        status(L"分析完成，共 " + std::to_wstring(analysis_->programs.size()) + L" 个可选节目。\r\n节目 " +
+        const auto prefix = toolNotice.empty() ? Text{} : toolNotice + L"\r\n";
+        status(prefix + L"分析完成，共 " + std::to_wstring(analysis_->programs.size()) + L" 个可选节目。\r\n节目 " +
             std::to_wstring(program.id + 1) + L"：一共 " + segments.describe() + L"，" +
             describeMedia(segments.duration > 0 ? segments.duration : analysis_->duration,
                           segments.bytes, segments.count != 0, program.streams));

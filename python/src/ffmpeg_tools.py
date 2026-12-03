@@ -1,6 +1,7 @@
 """Locate and validate external Windows FFmpeg installations."""
 
 import json
+from itertools import chain
 import os
 from pathlib import Path
 
@@ -35,12 +36,27 @@ def load_tools(path):
     return existing_tools(values) if isinstance(values, dict) else {}
 
 
-def validate_tool(name, path, job):
-    if path.name.casefold() != f"{name}.exe" or not path.is_file():
-        raise MergeError(f"请选择有效的 {name}.exe 文件。")
+def read_tool_version(name, path, job):
     output = job.run([path, "-version"]).split()
     if len(output) < 3 or output[:2] != [name, "version"]:
         raise MergeError(f"无法识别 {name}.exe 的版本。")
+    return output[2]
+
+
+def tool_versions(tools, job):
+    versions = {}
+    for name, path in tools.items():
+        try:
+            versions[name] = read_tool_version(name, path, job)
+        except (MergeError, OSError):
+            versions[name] = "未知"
+    return versions
+
+
+def validate_tool(name, path, job):
+    if path.name.casefold() != f"{name}.exe" or not path.is_file():
+        raise MergeError(f"请选择有效的 {name}.exe 文件。")
+    read_tool_version(name, path, job)
     return str(path)
 
 
@@ -89,6 +105,7 @@ def configure_tools(values, current, job, selected=None):
 
 def candidate_directories(app_dir):
     yield app_dir
+    yield from sorted(app_dir.glob("ffmpeg*"))
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         if entry.strip().strip('"'):
             yield Path(os.path.expandvars(entry.strip().strip('"')))
@@ -111,29 +128,37 @@ def candidate_directories(app_dir):
 
 
 def search_installations(app_dir, current, job, progress):
-    tools = existing_tools(current)
-    if len(tools) == len(TOOL_NAMES):
-        return tools
+    def runnable(name, path):
+        try:
+            return validate_tool(name, path, job)
+        except (MergeError, OSError):
+            return None
+
+    verified = {}
+    for name, path in existing_tools(current).items():
+        if runnable(name, Path(path)):
+            verified[name] = path
+    parents = [Path(path).parent for path in verified.values()]
+    if len(parents) == len(TOOL_NAMES) and parents[0] == parents[1]:
+        return verified
     folders = {}
-    for directory in candidate_directories(app_dir):
+    for directory in chain(parents, candidate_directories(app_dir)):
         job.check()
-        if directory.is_absolute():
-            folders.setdefault(str(directory).casefold(), directory)
-    for index, directory in enumerate(folders.values(), 1):
+        for folder in (directory, directory / "bin"):
+            if folder.is_absolute() and folder.is_dir():
+                folders.setdefault(os.path.normcase(os.path.normpath(folder)), folder)
+    fallback = verified.copy()
+    for index, folder in enumerate(folders.values(), 1):
         job.check()
         progress(index, len(folders))
+        pair = {}
         for name in TOOL_NAMES:
-            if name in tools:
-                continue
-            for folder in (directory, directory / "bin"):
-                executable = folder / f"{name}.exe"
-                if not executable.is_file():
-                    continue
-                try:
-                    tools[name] = validate_tool(name, executable, job)
-                    break
-                except (MergeError, OSError):
-                    continue
-        if len(tools) == len(TOOL_NAMES):
-            break
-    return tools
+            path = folder / f"{name}.exe"
+            saved = verified.get(name)
+            tool = saved if saved and Path(saved) == path else runnable(name, path)
+            if tool:
+                pair[name] = tool
+                fallback.setdefault(name, tool)
+        if len(pair) == len(TOOL_NAMES):
+            return pair
+    return fallback

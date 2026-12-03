@@ -50,12 +50,12 @@ def format_size(size):
         return "未知"
     if size < 10_000:
         return f"{size:,} Bytes"
-    unit_size = 1000
+    unit_size = 1024
     for unit in ("KB", "MB", "GB", "TB", "PB"):
         hundredths = (size * 100 + unit_size // 2) // unit_size
         if hundredths < 100_000 or unit == "PB":
             return f"{hundredths // 100}.{hundredths % 100:02d} {unit}"
-        unit_size *= 1000
+        unit_size *= 1024
 
 
 def positive_int(value):

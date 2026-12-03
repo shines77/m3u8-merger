@@ -20,10 +20,14 @@ int wmain(int argc, wchar_t** argv) {
         Scratch output;
         const auto bytes = describeMedia(34, 9999, true, {});
         const auto kilobytes = describeMedia(83, 10000, true, {});
-        const auto megabytes = describeMedia(3661, 999995, true, {});
+        const auto kilobyteLimit = describeMedia(1, 1023994, true, {});
+        const auto megabytes = describeMedia(3661, 1048576, true, {});
+        const auto gigabytes = describeMedia(1, 1073741824, true, {});
         if (bytes.find(L"34 秒，文件大小：9,999 Bytes") == Text::npos ||
-            kilobytes.find(L"01:23，文件大小：10.00 KB") == Text::npos ||
-            megabytes.find(L"01:01:01，文件大小：1.00 MB") == Text::npos)
+            kilobytes.find(L"01:23，文件大小：9.77 KB") == Text::npos ||
+            kilobyteLimit.find(L"文件大小：999.99 KB") == Text::npos ||
+            megabytes.find(L"01:01:01，文件大小：1.00 MB") == Text::npos ||
+            gigabytes.find(L"文件大小：1.00 GB") == Text::npos)
             throw Error{L"媒体时长或文件大小格式不正确。"};
         const auto audioOutput = join(output.path, L"index.mp4");
         writeFile(audioOutput, "original");

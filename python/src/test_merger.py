@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from ffmpeg_tools import TOOL_NAMES, configure_tools
+from ffmpeg_tools import TOOL_NAMES, configure_tools, search_installations, tool_versions
 from media_summary import describe_media, format_duration, format_size
 from merger import (Analysis, Job, MergeError, Playlist, detect_hardware_encoders, find_tools, preview_path,
                     publish_output, rate_windows, sample_media, sample_path)
@@ -133,8 +133,10 @@ class MediaSummaryTest(unittest.TestCase):
     def test_duration_and_size_boundaries(self):
         self.assertEqual([format_duration(seconds) for seconds in (34, 83, 3661)], ["34 秒", "01:23", "01:01:01"])
         self.assertEqual(
-            [format_size(size) for size in (3453, 9999, 10000, 13450, 999994, 999995, 4130000, 2340000000)],
-            ["3,453 Bytes", "9,999 Bytes", "10.00 KB", "13.45 KB", "999.99 KB", "1.00 MB", "4.13 MB", "2.34 GB"],
+            [format_size(size) for size in (3453, 9999, 10000, 13450, 1023994, 1023995, 1024**2, 4130000,
+                                            2340000000, 1024**3, 1024**4)],
+            ["3,453 Bytes", "9,999 Bytes", "9.77 KB", "13.13 KB", "999.99 KB", "0.98 MB", "1.00 MB", "3.94 MB",
+             "2.18 GB", "1.00 GB", "1.00 TB"],
         )
 
     def test_per_variant_ranges_and_external_audio(self):
@@ -284,6 +286,32 @@ class TranscodeTest(unittest.TestCase):
 
 
 class ToolPairingTest(unittest.TestCase):
+    def test_search_prefers_a_working_pair_over_split_tools(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "bin").mkdir()
+            (root / "paired" / "bin").mkdir(parents=True)
+            split = {"ffmpeg": str(root / "ffmpeg.exe"), "ffprobe": str(root / "bin" / "ffprobe.exe")}
+            paired = {name: str(root / "paired" / "bin" / f"{name}.exe") for name in TOOL_NAMES}
+            for path in (*split.values(), *paired.values()):
+                Path(path).touch()
+            job = Job()
+
+            def versions(command):
+                path = Path(command[0])
+                if path.read_text() == "invalid":
+                    raise MergeError("not runnable")
+                version = "8.0.1-essentials_build" if "paired" in path.parts else "9.0.1-full_build"
+                return f"{path.stem} version {version}\nconfiguration: example"
+
+            with patch("ffmpeg_tools.candidate_directories", return_value=[root, root / "paired"]), \
+                    patch.object(job, "run", side_effect=versions):
+                result = search_installations(root, split, job, lambda *_: None)
+                self.assertEqual(result, paired)
+                self.assertEqual(tool_versions(result, job), dict.fromkeys(TOOL_NAMES, "8.0.1-essentials_build"))
+                Path(paired["ffprobe"]).write_text("invalid")
+                self.assertEqual(search_installations(root, split, job, lambda *_: None), split)
+
     def test_either_new_tool_replaces_the_other_with_its_sibling(self):
         with TemporaryDirectory() as folder:
             old, new = (Path(folder) / label for label in ("old", "new"))
