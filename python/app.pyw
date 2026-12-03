@@ -5,10 +5,12 @@ import json
 import os
 from pathlib import Path
 import queue
+import struct
 import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
+from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from ffmpeg_tools import TOOL_NAMES, configure_tools, existing_tools, load_tools, search_installations, startup_tools
 from merger import Analysis, Cancelled, Job
@@ -18,7 +20,7 @@ from transcode_dialog import settings_dialog
 
 COPY_MODE = "原样封装"
 PRESET_MODE = "转码为 H.264 / AAC"
-CUSTOM_MODE = "自定义转码"
+CUSTOM_MODE = "自定义转码参数"
 
 
 def application_directory():
@@ -49,6 +51,7 @@ class MergerWindow:
         self.analysis = None
         self.job = None
         self.closing = False
+        self.confirming_close = False
         self.events = queue.Queue()
         self.source = tk.StringVar()
         self.destination = tk.StringVar()
@@ -74,14 +77,17 @@ class MergerWindow:
         except (OSError, UnicodeError):
             self.playlist_directory = application_directory()
 
-        root.title("本地 M3U8 转 MP4 · 轻量版" if light else "本地 M3U8 转 MP4")
-        root.minsize(650, 370)
+        bits = struct.calcsize("P") * 8
+        root.title(f"M3U8 转 MP4{' · 轻量版' if light else ''}（{bits} 位版）")
+        icon = Path(__file__).with_name("app.ico")
+        if not getattr(sys, "frozen", False):
+            icon = icon.parent.parent / "cpp" / "app.ico"
+        if os.name == "nt" and icon.is_file():
+            root.iconbitmap(default=str(icon))
+        root.minsize(650, 330)
         root.columnconfigure(0, weight=1)
-        ttk.Label(root, text="本地 M3U8 转 MP4", font=("Microsoft YaHei UI", 20, "bold")).grid(
-            row=0, column=0, sticky="w", padx=24, pady=(20, 16)
-        )
-        form = ttk.Frame(root, padding=(24, 0))
-        form.grid(row=1, column=0, sticky="ew")
+        form = ttk.LabelFrame(root, text="转换任务", padding=(10, 2))
+        form.grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 0))
         form.columnconfigure(1, weight=1)
         self.source_entry, self.source_button = self.path_field(form, 0, "播放列表", self.source, self.pick_source)
         self.output_entry, self.output_button = self.path_field(
@@ -89,45 +95,61 @@ class MergerWindow:
         )
         self.scan_button = ttk.Button(form, text="分析列表", command=self.analyze)
         self.scan_button.grid(row=0, column=3, padx=(6, 0))
-        ttk.Label(form, text="画质与轨道").grid(row=1, column=0, sticky="w", pady=7)
+        ttk.Label(form, text="画质与轨道：").grid(row=1, column=0, sticky="w", pady=7)
         self.program_box = ttk.Combobox(form, textvariable=self.program, state="disabled")
         self.program_box.grid(row=1, column=1, columnspan=3, sticky="ew", padx=(10, 0))
-        ttk.Label(form, text="导出模式").grid(row=2, column=0, sticky="w", pady=7)
+        ttk.Label(form, text="导出模式：").grid(row=2, column=0, sticky="w", pady=7)
         self.mode_box = ttk.Combobox(
             form, textvariable=self.mode, values=(COPY_MODE, PRESET_MODE, CUSTOM_MODE), state="readonly"
         )
         self.mode_box.grid(row=2, column=1, columnspan=2, sticky="ew", padx=(10, 0))
         self.settings_button = ttk.Button(form, text="设置…", command=self.configure_transcode)
         self.settings_button.grid(row=2, column=3, padx=(6, 0))
-        if light:
-            self.add_tools_controls(form)
-
-        footer = ttk.Frame(root, padding=(24, 14, 24, 20))
-        footer.grid(row=2, column=0, sticky="ew")
-        footer.columnconfigure(0, weight=1)
-        self.bar = ttk.Progressbar(footer, maximum=100)
-        self.bar.grid(row=0, column=0, columnspan=4, sticky="ew", pady=(0, 9))
-        ttk.Label(footer, textvariable=self.status, wraplength=590).grid(row=1, column=0, columnspan=4, sticky="w")
-        ttk.Label(footer, textvariable=self.warning, foreground="#855300", wraplength=590).grid(
-            row=2, column=0, columnspan=4, sticky="w"
-        )
         self.folder_button = ttk.Button(
-            footer, text="打开输出文件夹", command=lambda: self.open_export(folder=True), state="disabled",
+            form, text="打开文件夹", command=lambda: self.open_export(folder=True), state="disabled",
         )
-        self.folder_button.grid(row=3, column=0, sticky="e", padx=(0, 6), pady=(12, 0))
+        self.folder_button.grid(row=3, column=3, padx=(6, 0))
+        if light:
+            tools = ttk.LabelFrame(root, text="媒体工具", padding=(10, 2))
+            tools.grid(row=1, column=0, sticky="ew", padx=12, pady=(8, 0))
+            tools.columnconfigure(1, weight=1)
+            self.add_tools_controls(tools)
+
+        progress = ttk.LabelFrame(root, text="转换进度", padding=(10, 8))
+        progress.grid(row=2, column=0, sticky="ew", padx=12, pady=(8, 0))
+        progress.columnconfigure(1, weight=1)
+        ttk.Label(progress, text="进度：").grid(row=0, column=0, sticky="w", padx=(0, 10))
+        self.bar = ttk.Progressbar(progress, maximum=100)
+        self.bar.grid(row=0, column=1, sticky="ew", pady=(0, 6))
+        ttk.Label(progress, text="信息提示：").grid(row=1, column=0, sticky="nw", padx=(0, 10))
+        style = ttk.Style(root)
+        style.configure("Error.TLabel", foreground="#c00000")
+        style.configure("Export.TLabel", foreground="#0051b5")
+        self.status_label = ttk.Label(progress, textvariable=self.status, width=1)
+        self.status_label.grid(row=1, column=1, sticky="ew")
+        warning_label = ttk.Label(progress, textvariable=self.warning, width=1)
+        warning_label.grid(row=2, column=1, sticky="ew")
+        for label in (self.status_label, warning_label):
+            label.bind("<Configure>", lambda event: event.widget.configure(wraplength=event.width))
+
+        footer = ttk.Frame(root, padding=(12, 8, 12, 12))
+        footer.grid(row=3, column=0, sticky="ew")
+        footer.columnconfigure(0, weight=1)
+        self.close_button = ttk.Button(footer, text="关闭窗口", command=self.request_close)
+        self.close_button.grid(row=0, column=1, padx=(0, 6))
         self.play_button = ttk.Button(footer, text="播放 MP4", command=self.open_export, state="disabled")
-        self.play_button.grid(row=3, column=1, padx=(0, 6), pady=(12, 0))
-        self.cancel_button = ttk.Button(footer, text="取消", command=self.cancel, state="disabled")
-        self.cancel_button.grid(row=3, column=2, padx=(0, 6), pady=(12, 0))
+        self.play_button.grid(row=0, column=2, padx=(0, 6))
         self.export_button = ttk.Button(footer, text="导出 MP4", command=self.export, state="disabled")
-        self.export_button.grid(row=3, column=3, pady=(12, 0))
+        self.export_button.grid(row=0, column=3)
         self.source.trace_add("write", self.source_changed)
         self.mode.trace_add("write", self.suggest_output)
         for field in self.tool_paths.values():
             field.trace_add("write", self.tool_path_changed)
         self.program_box.bind("<<ComboboxSelected>>", self.suggest_output)
         self.source_entry.bind("<Return>", lambda _: self.analyze() if self.job is None else None)
-        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.protocol("WM_DELETE_WINDOW", self.request_close)
+        root.drop_target_register(DND_FILES)
+        root.dnd_bind("<<Drop>>", self.drop_source)
         self.poll_timer = root.after(80, self.poll)
         self.startup_prompt = root.after_idle(self.check_startup_tools) if light else None
 
@@ -141,7 +163,7 @@ class MergerWindow:
     def add_tools_controls(self, form):
         self.tools = load_tools(self.tools_history)
         buttons = []
-        for row, (name, label) in enumerate(zip(TOOL_NAMES, ("FFmpeg", "FFprobe")), 4):
+        for row, (name, label) in enumerate(zip(TOOL_NAMES, ("FFmpeg", "FFprobe"))):
             field = tk.StringVar(value=self.tools.get(name, ""))
             entry, button = self.path_field(
                 form, row, label, field, lambda tool=name: self.choose_tool(tool),
@@ -152,7 +174,7 @@ class MergerWindow:
             self.tool_entries[name] = entry
             buttons.append(button)
         search = ttk.Button(form, text="搜索…", command=self.search_tools)
-        search.grid(row=4, column=3, padx=(6, 0))
+        search.grid(row=0, column=3, padx=(6, 0))
         self.tools_buttons = (*buttons, search)
 
     def entered_tools(self):
@@ -162,7 +184,7 @@ class MergerWindow:
     def tool_path_changed(self, *_):
         self.refresh_export_button()
         if self.job is None and self.entered_tools() != self.tools:
-            self.status.set("按 Enter 应用工具路径，或点击「分析列表」。")
+            self.set_status("按 Enter 应用工具路径，或点击「分析列表」。")
 
     def apply_tools(self, values, selected=None):
         if self.job is None:
@@ -188,10 +210,10 @@ class MergerWindow:
         if self.job or self.closing:
             return
         approved = messagebox.askyesno(
-            "搜索 FFmpeg",
+            "搜索 FFmpeg 工具",
             "要搜索已安装的 FFmpeg 和 FFprobe 吗？\n"
             "将检查 PATH、应用目录和常见安装位置。也可以直接输入路径或点击「选择」。",
-            parent=self.root,
+            default=messagebox.YES, parent=self.root,
         )
         if approved:
             values = self.entered_tools()
@@ -204,10 +226,10 @@ class MergerWindow:
                 )
             self.start_job("tools", "正在搜索 FFmpeg…", work, animated=False)
         elif len(self.tools) < len(TOOL_NAMES):
-            self.status.set("请输入缺少的工具路径，或点击「选择」。")
+            self.set_status("请输入缺少的工具路径，或点击「选择」。")
 
     def path_field(self, form, row, caption, value, command, *, button_text="浏览…", show_tail=False):
-        ttk.Label(form, text=caption).grid(row=row, column=0, sticky="w", pady=7)
+        ttk.Label(form, text=caption + "：").grid(row=row, column=0, sticky="w", pady=7)
         entry = ttk.Entry(form, textvariable=value)
         entry.grid(row=row, column=1, sticky="ew", padx=(10, 6))
         if show_tail:
@@ -224,14 +246,37 @@ class MergerWindow:
             filetypes=[("HLS 播放列表", "*.m3u8 *.m3u"), ("所有文件", "*")],
         )
         if path:
-            self.playlist_directory = Path(path).parent
-            try:
-                self.playlist_history.parent.mkdir(parents=True, exist_ok=True)
-                self.playlist_history.write_text(str(self.playlist_directory), encoding="utf-8")
-            except OSError:
-                pass
-            self.source.set(path)
-            self.analyze()
+            self.select_source(Path(path))
+
+    def drop_source(self, event):
+        if self.job or self.closing or self.root.grab_current():
+            return REFUSE_DROP
+        paths = self.root.tk.splitlist(event.data)
+        if len(paths) != 1:
+            error = ("无法打开播放列表", "请一次拖入一个播放列表文件。")
+        else:
+            path = Path(paths[0])
+            if path.suffix.lower() not in {".m3u8", ".m3u"}:
+                error = ("不支持的文件格式", "请拖入 .m3u8 或 .m3u 播放列表文件。")
+            elif not path.is_file():
+                error = ("无法打开播放列表", "请选择存在的播放列表文件。")
+            else:
+                self.root.after_idle(self.select_source, path)
+                return COPY
+        self.root.after_idle(self.report_error, *error)
+        return REFUSE_DROP
+
+    def select_source(self, path):
+        if self.job or self.closing:
+            return
+        self.playlist_directory = path.parent
+        try:
+            self.playlist_history.parent.mkdir(parents=True, exist_ok=True)
+            self.playlist_history.write_text(str(self.playlist_directory), encoding="utf-8")
+        except OSError:
+            pass
+        self.source.set(str(path))
+        self.analyze()
 
     def pick_output(self):
         current = Path(self.destination.get())
@@ -277,7 +322,7 @@ class MergerWindow:
         self.program_box["values"] = ()
         self.warning.set("")
         self.bar["value"] = 0
-        self.status.set("请选择本地 M3U8 播放列表，或输入路径后点击「分析列表」。")
+        self.set_status("请选择本地 M3U8 播放列表，或输入路径后点击「分析列表」。")
         self.refresh_controls()
 
     def refresh_controls(self):
@@ -291,7 +336,7 @@ class MergerWindow:
         self.program_box["state"] = "readonly" if self.analysis and not busy else "disabled"
         self.mode_box["state"] = "disabled" if busy else "readonly"
         self.refresh_export_button()
-        self.cancel_button["state"] = "normal" if busy else "disabled"
+        self.close_button["state"] = "disabled" if busy else "normal"
         can_play = not busy and self.last_export is not None and hasattr(os, "startfile")
         self.play_button["state"] = "normal" if can_play else "disabled"
         self.folder_button["state"] = "normal" if can_play else "disabled"
@@ -303,7 +348,7 @@ class MergerWindow:
     def analyze(self):
         path = Path(self.source.get().strip().strip('"'))
         if not path.is_file():
-            messagebox.showerror("无法分析", "请选择存在的播放列表文件。", parent=self.root)
+            self.report_error("无法分析", "请选择存在的播放列表文件。")
             return
         self.source_changed()
         self.suggest_output()
@@ -315,7 +360,7 @@ class MergerWindow:
                 return
             current = existing_tools(self.tools)
             if len(current) < len(TOOL_NAMES):
-                self.status.set("请先输入 FFmpeg 和 FFprobe 的路径，或使用「选择」和「搜索」。")
+                self.set_status("请先输入 FFmpeg 和 FFprobe 的路径，或使用「选择」和「搜索」。")
                 return
             tools = tuple(current[name] for name in TOOL_NAMES)
         self.start_job("analyzed", "正在分析播放列表…", lambda job: Analysis(path, job, tools), animated=True)
@@ -324,13 +369,13 @@ class MergerWindow:
         value = self.destination.get().strip().strip('"')
         path = Path(value)
         if not value or path.suffix.lower() != ".mp4" or not path.parent.is_dir() or path.is_dir():
-            messagebox.showerror("无法导出", "请选择一个输出目录已存在的 .mp4 文件路径。", parent=self.root)
+            self.report_error("无法导出", "请选择一个输出目录已存在的 .mp4 文件路径。")
             return
         overwrite = numbered = False
         if path.exists() or path.is_symlink():
             choice = messagebox.askyesnocancel(
                 "输出文件已存在", f"{path}\n\n选「是」覆盖原文件，选「否」使用递增文件名。",
-                default=messagebox.CANCEL, parent=self.root,
+                default=messagebox.NO, parent=self.root,
             )
             if choice is None:
                 return
@@ -355,17 +400,25 @@ class MergerWindow:
             return
         target = path.parent if folder else path
         if not (target.is_dir() if folder else target.is_file()):
-            messagebox.showerror("无法打开", "输出文件或文件夹已移动或删除。", parent=self.root)
+            self.report_error("无法打开", "输出文件或文件夹已移动或删除。")
             return
         try:
             os.startfile(str(target), "open")
         except OSError as exc:
-            messagebox.showerror("无法打开", f"Windows 无法打开所选路径。\n{exc}", parent=self.root)
+            self.report_error("无法打开", f"Windows 无法打开所选路径。\n{exc}")
+
+    def set_status(self, text, style="TLabel"):
+        self.status_label.configure(style=style)
+        self.status.set(text)
+
+    def report_error(self, title, text):
+        self.set_status(text, "Error.TLabel")
+        messagebox.showerror(title, text, parent=self.root)
 
     def start_job(self, event, label, work, animated):
         job = self.job = Job()
         self.refresh_controls()
-        self.status.set(label)
+        self.set_status(label, "Export.TLabel" if event == "exported" else "TLabel")
         self.bar.configure(mode="indeterminate" if animated else "determinate", value=0)
         if animated:
             self.bar.start(15)
@@ -381,22 +434,20 @@ class MergerWindow:
 
         threading.Thread(target=run, daemon=True).start()
 
-    def cancel(self):
-        self.job.cancel()
-        self.cancel_button["state"] = "disabled"
-        self.status.set("正在取消…")
-
     def poll(self):
         self.poll_timer = None
-        while not self.events.empty():
+        # Native message boxes can run Tk timers while the close choice is pending.
+        while not self.confirming_close and not self.events.empty():
             event, value = self.events.get_nowait()
             if event == "status":
-                self.status.set(value)
+                if not self.closing:
+                    self.set_status(value, "Export.TLabel")
                 continue
             if event == "search_progress":
-                index, total = value
-                self.status.set(f"正在搜索 FFmpeg · 正在检查 {index}/{total} 个目录")
-                self.bar["value"] = 100 * index / total
+                if not self.closing:
+                    index, total = value
+                    self.set_status(f"正在搜索 FFmpeg · 正在检查 {index}/{total} 个目录")
+                    self.bar["value"] = 100 * index / total
                 continue
             if event == "progress":
                 if self.analysis.duration:
@@ -404,6 +455,11 @@ class MergerWindow:
                 continue
             self.job = None
             self.bar.stop()
+            if self.closing:
+                if event == "analyzed":
+                    value.close()
+                self.close()
+                return
             finished = event == "exported" or (event == "tools" and value)
             self.bar.configure(mode="determinate", value=100 if finished else 0)
             if event == "analyzed":
@@ -413,10 +469,10 @@ class MergerWindow:
                 self.suggest_output()
                 self.warning.set("\n".join(value.warnings))
                 duration = f"，约 {value.duration:.1f} 秒" if value.duration else ""
-                self.status.set(f"分析完成，共 {len(value.programs)} 个可选节目{duration}。")
+                self.set_status(f"分析完成，共 {len(value.programs)} 个可选节目{duration}。")
             elif event == "exported":
                 self.last_export = value
-                self.status.set(f"已导出 {value}")
+                self.set_status(f"已导出 {value}", "Export.TLabel")
             elif event in {"tools", "startup_tools"}:
                 if value != self.tools and self.analysis:
                     self.source_changed()
@@ -431,30 +487,40 @@ class MergerWindow:
                     pass
                 missing = [f"{name}.exe" for name in TOOL_NAMES if name not in value]
                 if missing:
-                    self.status.set(f"请输入 {' 和 '.join(missing)} 的路径，或点击「选择」。")
+                    self.set_status(f"请输入 {' 和 '.join(missing)} 的路径，或点击「选择」。")
                     if event == "startup_tools" and not self.closing:
                         self.startup_prompt = self.root.after_idle(self.search_tools)
                 elif not self.closing and Path(self.source.get().strip().strip('"')).is_file():
                     self.analyze()
                 else:
-                    self.status.set("FFmpeg 和 FFprobe 已就绪。请选择本地 M3U8 播放列表。")
+                    self.set_status("FFmpeg 和 FFprobe 已就绪。请选择本地 M3U8 播放列表。")
             elif event == "cancelled":
-                self.status.set("操作已取消。")
+                self.set_status("操作已取消。")
             else:
-                self.status.set("处理失败。")
-                if not self.closing:
-                    messagebox.showerror("处理失败", value, parent=self.root)
-            if self.closing:
-                self.close()
-                return
+                self.report_error("处理失败", value)
             self.refresh_controls()
         self.poll_timer = self.root.after(80, self.poll)
 
-    def close(self):
-        if self.job:
-            self.closing = True
-            self.cancel()
+    def request_close(self):
+        if self.closing or self.confirming_close:
             return
+        if self.job:
+            self.confirming_close = True
+            try:
+                approved = messagebox.askyesno(
+                    "关闭窗口", "正在运行中，关闭会丢失数据，确定要退出吗？",
+                    default=messagebox.NO, parent=self.root,
+                )
+            finally:
+                self.confirming_close = False
+            if approved:
+                self.closing = True
+                self.job.cancel()
+                self.set_status("正在停止当前操作并关闭窗口…")
+            return
+        self.close()
+
+    def close(self):
         if self.analysis:
             self.analysis.close()
         for timer in (self.poll_timer, self.startup_prompt):
@@ -469,6 +535,6 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description="本地 M3U8 转 MP4")
         parser.add_argument("--light", action="store_true", help="验证使用外部工具的轻量版界面")
         light = parser.parse_args().light
-    root = tk.Tk()
+    root = TkinterDnD.Tk()
     MergerWindow(root, light=light)
     root.mainloop()

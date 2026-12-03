@@ -24,7 +24,7 @@ def settings_dialog(parent, current):
         group.columnconfigure(1, weight=1)
 
     def field(group, row, name, items, value):
-        ttk.Label(group, text=name).grid(row=row, column=0, sticky="w", pady=5)
+        ttk.Label(group, text=name + "：").grid(row=row, column=0, sticky="w", pady=5)
         variable = tk.StringVar(window, value=value)
         box = ttk.Combobox(
             group, textvariable=variable, values=tuple(items), state="readonly", width=19,
@@ -48,9 +48,9 @@ def settings_dialog(parent, current):
     fps = numeric_field(video, 3, "帧率 (fps)", "原始帧率", FRAME_RATES, current.frame_rate)
     video_rate = numeric_field(video, 4, "码率 (kbps)", "原始码率", VIDEO_RATES, current.video_rate)
     audio_codec = field(audio, 0, "音频编码器", (original, *AUDIO_CODECS), label_for(AUDIO_CODECS, current.audio_codec, original))
-    sampling = numeric_field(audio, 1, "采样率 (Hz)", "原始采样率", SAMPLE_RATES, current.sample_rate)
-    channels = field(audio, 2, "声道", CHANNELS, label_for(CHANNELS, current.channels, "双声道"))
-    audio_rate = numeric_field(audio, 3, "比特率 (kbps)", "原始比特率", AUDIO_RATES, current.audio_rate)
+    channels = field(audio, 1, "声道", CHANNELS, label_for(CHANNELS, current.channels, "双声道"))
+    sampling = numeric_field(audio, 3, "采样率 (Hz)", "原始采样率", SAMPLE_RATES, current.sample_rate)
+    audio_rate = numeric_field(audio, 4, "比特率 (kbps)", "原始比特率", AUDIO_RATES, current.audio_rate)
 
     dimensions = ttk.Frame(video)
     dimensions.grid(row=2, column=1, sticky="w", padx=(10, 0))
@@ -61,6 +61,9 @@ def settings_dialog(parent, current):
     width_entry.pack(side="left")
     ttk.Label(dimensions, text=" × ").pack(side="left")
     height_entry.pack(side="left")
+    window.update_idletasks()
+    for group in (video, audio):
+        group.rowconfigure(2, minsize=dimensions.winfo_reqheight())
 
     def show_dimensions(*_):
         if size.get() == "自定义":
@@ -101,8 +104,10 @@ def settings_dialog(parent, current):
 
     buttons = ttk.Frame(content)
     buttons.grid(row=1, column=0, columnspan=2, sticky="e", pady=(12, 0))
-    ttk.Button(buttons, text="取消", command=window.destroy).pack(side="left", padx=(0, 6))
-    ttk.Button(buttons, text="确定", command=accept).pack(side="left")
+    confirm = ttk.Button(buttons, text="确定", command=accept, default="active")
+    confirm.pack(side="left", padx=(0, 6))
+    ttk.Button(buttons, text="关闭", command=window.destroy).pack(side="left")
+    confirm.bind("<Return>", lambda _: accept())
     window.bind("<Escape>", lambda _: window.destroy())
     window.resizable(False, False)
     parent.update_idletasks()
@@ -114,5 +119,6 @@ def settings_dialog(parent, current):
     if not window.winfo_viewable():
         window.wait_visibility()
     window.grab_set()
+    confirm.focus_set()
     window.wait_window()
     return result

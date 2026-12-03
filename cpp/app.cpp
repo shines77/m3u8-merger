@@ -129,6 +129,7 @@ private:
 };
 
 enum class Task { Startup, Tools, Analyze, Export };
+enum class StatusKind { Normal, Error, Export };
 struct Result {
     explicit Result(Task value) : task(value) {}
     Task task;
@@ -170,6 +171,10 @@ protected:
         ScreenToClient(&modeBounds);
         ScreenToClient(&buttonBounds);
         settingsButton->MoveWindow(buttonBounds.left, modeBounds.top, buttonBounds.Width(), modeBounds.Height());
+        for (int id : {IDC_STATUS, IDC_WARNING})
+            GetDlgItem(id)->ModifyStyle(WS_BORDER | WS_TABSTOP, 0);
+        GetDlgItem(IDC_WARNING)->ShowWindow(SW_HIDE);
+        DragAcceptFiles();
         SendDlgItemMessage(IDC_PROGRESS, PBM_SETRANGE32, 0, 100);
         controls();
         PostMessage(StartupMessage);
@@ -203,7 +208,7 @@ protected:
                 case IDC_EXPORT: exportVideo(); return TRUE;
                 }
             } catch (const Error& error) {
-                MessageBox(error.message.c_str(), L"处理失败", MB_ICONERROR);
+                reportError(L"处理失败", error.message);
                 return TRUE;
             }
         }
@@ -236,6 +241,38 @@ protected:
         }
         if (deferredResult_) finish(std::move(deferredResult_));
     }
+    afx_msg void OnDropFiles(HDROP drop) {
+        Text path;
+        const auto count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        if (count == 1 && !busy_ && IsWindowEnabled()) {
+            const auto length = DragQueryFileW(drop, 0, nullptr, 0);
+            std::vector<wchar_t> buffer(length + 1);
+            if (DragQueryFileW(drop, 0, buffer.data(), length + 1)) path = buffer.data();
+        }
+        DragFinish(drop);
+        if (busy_ || !IsWindowEnabled() || count == 0) return;
+        if (count != 1) { reportError(L"无法打开播放列表", L"请一次拖入一个播放列表文件。"); return; }
+        const auto name = lower(filename(path));
+        const auto dot = name.rfind(L'.');
+        const auto extension = dot == Text::npos ? Text{} : name.substr(dot);
+        if (extension != L".m3u8" && extension != L".m3u") {
+            reportError(L"不支持的文件格式", L"请拖入 .m3u8 或 .m3u 播放列表文件。");
+        } else if (!isFile(path)) {
+            reportError(L"无法打开播放列表", L"请选择存在的播放列表文件。");
+        } else {
+            selectSource(path);
+        }
+    }
+    afx_msg HBRUSH OnCtlColor(CDC* dc, CWnd* control, UINT type) {
+        const auto brush = CDialog::OnCtlColor(dc, control, type);
+        const auto id = control->GetDlgCtrlID();
+        if (id != IDC_STATUS && id != IDC_WARNING) return brush;
+        const auto kind = id == IDC_STATUS ? statusKind_ : StatusKind::Normal;
+        dc->SetTextColor(kind == StatusKind::Error ? RGB(192, 0, 0) :
+            kind == StatusKind::Export ? RGB(0, 81, 181) : GetSysColor(COLOR_WINDOWTEXT));
+        dc->SetBkColor(GetSysColor(COLOR_BTNFACE));
+        return GetSysColorBrush(COLOR_BTNFACE);
+    }
     afx_msg LRESULT startup(WPARAM, LPARAM) {
         const auto configured = tools_;
         begin(Task::Startup, L"正在检查工具配置…", true, [configured](Result& result, const Cancel& cancel) {
@@ -245,7 +282,7 @@ protected:
     }
     afx_msg LRESULT showStatus(WPARAM, LPARAM address) {
         const std::unique_ptr<Text> text(reinterpret_cast<Text*>(address));
-        if (!cancel_) status(*text);
+        if (!cancel_) status(*text, statusKind_);
         return 0;
     }
     afx_msg LRESULT showProgress(WPARAM value, LPARAM) {
@@ -269,14 +306,13 @@ private:
         if (closing_) { CDialog::OnCancel(); return; }
         if (result->cancelled) status(L"操作已取消。");
         else if (!result->error.empty()) {
-            status(L"处理失败。");
-            MessageBox(result->error.c_str(), L"处理失败", MB_ICONERROR);
+            reportError(L"处理失败", result->error);
         } else if (result->task == Task::Analyze) {
             analysis_ = std::move(result->analysis);
             showPrograms();
         } else if (result->task == Task::Export) {
             lastExport_ = result->output;
-            status(L"已导出 " + lastExport_);
+            status(L"已导出 " + lastExport_, StatusKind::Export);
             SendDlgItemMessage(IDC_PROGRESS, PBM_SETPOS, 100);
         } else {
             if (tools_ != result->tools) clearAnalysis();
@@ -304,6 +340,7 @@ private:
     std::unique_ptr<Result> deferredResult_;
     std::thread worker_;
     Cancel cancel_{false};
+    StatusKind statusKind_ = StatusKind::Normal;
     bool busy_ = false, closing_ = false, changing_ = false, confirmingClose_ = false;
 
     void loadSettings() {
@@ -337,7 +374,15 @@ private:
         SetDlgItemText(id, path.c_str());
         tail(id);
     }
-    void status(const Text& text) { SetDlgItemText(IDC_STATUS, text.c_str()); }
+    void status(const Text& text, StatusKind kind = StatusKind::Normal) {
+        statusKind_ = kind;
+        SetDlgItemText(IDC_STATUS, text.c_str());
+        GetDlgItem(IDC_STATUS)->Invalidate();
+    }
+    void reportError(const Text& title, const Text& message) {
+        status(message, StatusKind::Error);
+        MessageBox(message.c_str(), title.c_str(), MB_ICONERROR);
+    }
     void controls() {
         for (int id : {IDC_SOURCE, IDC_BROWSE, IDC_ANALYZE, IDC_MODE, IDC_SETTINGS, IDC_OUTPUT, IDC_SAVE,
                         IDC_FFMPEG, IDC_FFPROBE, IDC_CHOOSE_FFMPEG, IDC_CHOOSE_FFPROBE, IDC_SEARCH_TOOLS})
@@ -363,7 +408,7 @@ private:
         cancel_ = false;
         busy_ = true;
         controls();
-        status(title);
+        status(title, task == Task::Export ? StatusKind::Export : StatusKind::Normal);
         SendDlgItemMessage(IDC_PROGRESS, PBM_SETPOS, 0);
         marquee(animated);
         worker_ = std::thread([this, task, work] {
@@ -383,6 +428,7 @@ private:
         analysis_.reset();
         combo(*this, IDC_PROGRAM).ResetContent();
         SetDlgItemText(IDC_WARNING, L"");
+        GetDlgItem(IDC_WARNING)->ShowWindow(SW_HIDE);
         status(L"请选择本地 M3U8 播放列表，或输入路径后点击「分析列表」。");
         controls();
     }
@@ -391,13 +437,13 @@ private:
         CFileDialog dialog(TRUE, nullptr, nullptr, OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY,
             L"HLS 播放列表 (*.m3u8;*.m3u)|*.m3u8;*.m3u|所有文件 (*.*)|*.*||", this);
         dialog.m_ofn.lpstrInitialDir = directory.c_str();
-        if (dialog.DoModal() == IDOK) {
-            const Text path(dialog.GetPathName());
-            lastDirectory_ = parent(path);
-            saveSettings();
-            setPath(IDC_SOURCE, path);
-            analyze();
-        }
+        if (dialog.DoModal() == IDOK) selectSource(static_cast<const wchar_t*>(dialog.GetPathName()));
+    }
+    void selectSource(const Text& path) {
+        lastDirectory_ = parent(path);
+        saveSettings();
+        setPath(IDC_SOURCE, path);
+        analyze();
     }
     void browseOutput() {
         const auto current = pathValue(read(*this, IDC_OUTPUT));
@@ -468,7 +514,7 @@ private:
     void analyze() {
         const auto source = pathValue(read(*this, IDC_SOURCE));
         if (!isFile(source)) {
-            MessageBox(L"请选择存在的播放列表文件。", L"无法分析", MB_ICONERROR);
+            reportError(L"无法分析", L"请选择存在的播放列表文件。");
             return;
         }
         clearAnalysis();
@@ -496,6 +542,7 @@ private:
         box.SetCurSel(0);
         suggest();
         SetDlgItemText(IDC_WARNING, analysis_->warning.c_str());
+        GetDlgItem(IDC_WARNING)->ShowWindow(analysis_->warning.empty() ? SW_HIDE : SW_SHOW);
         status(L"分析完成，共 " + std::to_wstring(analysis_->programs.size()) + L" 个可选节目。");
     }
     void exportVideo() {
@@ -505,7 +552,7 @@ private:
         const auto output = input.empty() ? Text{} : fullPath(input);
         if (output.size() < 4 || lower(output.substr(output.size() - 4)) != L".mp4" ||
             !isDirectory(parent(output)) || isDirectory(output)) {
-            MessageBox(L"请选择输出目录已存在的 MP4 文件路径。", L"无法导出", MB_ICONERROR);
+            reportError(L"无法导出", L"请选择输出目录已存在的 MP4 文件路径。");
             return;
         }
         Collision collision = Collision::Exclusive;
@@ -531,12 +578,14 @@ private:
         const auto path = folder ? parent(lastExport_) : lastExport_;
         if (!(folder ? isDirectory(path) : isFile(path)) ||
             reinterpret_cast<INT_PTR>(ShellExecuteW(m_hWnd, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
-            MessageBox(L"Windows 无法打开所选的输出路径。", L"无法打开", MB_ICONERROR);
+            reportError(L"无法打开", L"Windows 无法打开所选的输出路径。");
     }
 };
 
 BEGIN_MESSAGE_MAP(MainDialog, CDialog)
     ON_WM_CLOSE()
+    ON_WM_DROPFILES()
+    ON_WM_CTLCOLOR()
     ON_MESSAGE(StartupMessage, &MainDialog::startup)
     ON_MESSAGE(StatusMessage, &MainDialog::showStatus)
     ON_MESSAGE(ProgressMessage, &MainDialog::showProgress)
