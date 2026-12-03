@@ -486,19 +486,18 @@ Text describeMedia(double duration, unsigned long long bytes, bool knownSize, co
         const auto rate = stream.measuredBitRate > 0 ? stream.measuredBitRate : stream.bitRate;
         const auto bitrate = unitValue(rate > 0 ? std::max(1LL, (rate + 500) / 1000) : 0, L" Kbps");
         auto& details = video ? videoDetails : audioDetails;
-        if (!details.empty()) details += L"，";
+        details += L"\r\n";
         if (video) {
             const auto resolution = stream.width > 0 && stream.height > 0 ?
                 std::to_wstring(stream.width) + L"×" + std::to_wstring(stream.height) : L"未知";
             details += L"视频格式：" + codec + L"，分辨率：" + resolution + L"，帧率：" +
-                frameRateText(stream.frameRate) + L"，码率：" + bitrate;
+                frameRateText(stream.frameRate) + L"，码率：" + bitrate + L"。";
         } else {
             details += L"音频格式：" + codec + L"，声道：" + channelText(stream) +
-                L"，采样率：" + unitValue(stream.sampleRate, L" Hz") + L"，比特率：" + bitrate;
+                L"，采样率：" + unitValue(stream.sampleRate, L" Hz") + L"，比特率：" + bitrate + L"。";
         }
     }
-    if (videoDetails.empty() && audioDetails.empty()) return summary;
-    return summary + L"\r\n" + videoDetails + (videoDetails.empty() || audioDetails.empty() ? L"" : L"，") + audioDetails;
+    return summary + videoDetails + audioDetails;
 }
 
 Analysis::Analysis(const Text& source, const Tools& tools, const Cancel& cancel) : tools_(tools) {

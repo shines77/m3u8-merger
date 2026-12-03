@@ -54,6 +54,18 @@ class DiscontinuityTest(unittest.TestCase):
 
 
 class MediaSummaryTest(unittest.TestCase):
+    def test_track_sentences_appear_on_separate_lines(self):
+        audio = {"index": 0, "codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": 48000,
+                 "bit_rate": 128000}
+        video = {"index": 1, "codec_type": "video", "codec_name": "h264", "width": 1280, "height": 720,
+                 "avg_frame_rate": "30/1", "bit_rate": 1500000}
+        summary = describe_media(34, 3453, [audio, video])
+        self.assertEqual(summary.splitlines(), [
+            "视频总时长：34 秒，文件大小：3,453 Bytes。",
+            "视频格式：H.264，分辨率：1280×720，帧率：30，码率：1500 Kbps。",
+            "音频格式：AAC，声道：双声道，采样率：48000 Hz，比特率：128 Kbps。",
+        ])
+
     def test_duration_and_size_boundaries(self):
         self.assertEqual([format_duration(seconds) for seconds in (34, 83, 3661)], ["34 秒", "01:23", "01:01:01"])
         self.assertEqual(

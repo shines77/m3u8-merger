@@ -40,7 +40,7 @@ int wmain(int argc, wchar_t** argv) {
         if (firstInfo.find("aac") == std::string::npos) throw Error{L"video-01 输出缺少 AAC。"};
         const auto audioSummary = describeMedia(audioDetails.duration, audioDetails.bytes, true, audioDetails.streams);
         if (audioDetails.bytes != readFile(numbered).size() || audioSummary.find(L"音频格式：AAC") == Text::npos ||
-            audioSummary.find(L"视频格式：") != Text::npos)
+            audioSummary.find(L"视频格式：") != Text::npos || audioSummary.back() != L'。')
             throw Error{L"video-01 输出媒体信息不正确。"};
         runProcess({tools[0], L"-v", L"error", L"-xerror", L"-i", numbered, L"-f", L"null", L"-"}, cancel);
         const auto videoOutput = join(output.path, L"index-h264.mp4");
@@ -53,7 +53,8 @@ int wmain(int argc, wchar_t** argv) {
             if (track.kind == L"video") measuredVideoRate = track.measuredBitRate;
         if (secondSegments.count != 11 ||
             sourceSummary.find(L"视频格式：AV1，分辨率：1920×1080，帧率：30，码率：") == Text::npos ||
-            measuredVideoRate < 700000 || measuredVideoRate > 800000)
+            measuredVideoRate < 700000 || measuredVideoRate > 800000 ||
+            sourceSummary.find(L" Kbps。\r\n音频格式：AAC") == Text::npos || sourceSummary.back() != L'。')
             throw Error{L"video-02 节目媒体信息不正确。"};
         Settings preset;
         preset.video = L"h264";

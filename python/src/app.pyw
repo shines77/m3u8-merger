@@ -79,7 +79,7 @@ class MergerWindow:
             self.playlist_directory = application_directory()
 
         bits = struct.calcsize("P") * 8
-        root.title(f"M3U8 转 MP4{' · 轻量版' if light else ''}（{bits} 位版）")
+        root.title(f"M3U8 转 MP4{' · 轻量版' if light else ''} (Python {bits} 位版)")
         icon = Path(__file__).with_name("res") / "app.ico"
         if os.name == "nt" and icon.is_file():
             root.iconbitmap(default=str(icon))
@@ -491,7 +491,7 @@ class MergerWindow:
             elif event == "exported":
                 self.last_export, details, segments = value
                 media = describe_media(**details, prefix="MP4 ")
-                self.set_status(f"已导出 {self.last_export.name}，合并了 {segments.describe()}，{media}", "Export.TLabel")
+                self.set_status(f"已导出 {self.last_export}，合并了 {segments.describe()}，{media}", "Export.TLabel")
             elif event in {"tools", "startup_tools"}:
                 if value != self.tools and self.analysis:
                     self.source_changed()

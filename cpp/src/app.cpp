@@ -148,7 +148,7 @@ public:
 protected:
     BOOL OnInitDialog() override {
         CDialog::OnInitDialog();
-        SetWindowText(sizeof(void*) == 8 ? L"M3U8 转 MP4（64 位版）" : L"M3U8 转 MP4（32 位版）");
+        SetWindowText(sizeof(void*) == 8 ? L"M3U8 转 MP4 (C++ 64 位版)" : L"M3U8 转 MP4 (C++ 32 位版)");
         const auto icon = MAKEINTRESOURCE(IDI_APP);
         const auto instance = AfxGetResourceHandle();
         SetIcon(static_cast<HICON>(LoadImageW(instance, icon, IMAGE_ICON,
@@ -317,7 +317,7 @@ private:
             showPrograms();
         } else if (result->task == Task::Export) {
             lastExport_ = result->output;
-            status(L"已导出 " + filename(lastExport_) + L"，合并了 " + result->segments.describe() + L"，" +
+            status(L"已导出 " + lastExport_ + L"，合并了 " + result->segments.describe() + L"，" +
                 describeMedia(result->media.duration, result->media.bytes, true, result->media.streams, L"MP4 "),
                 StatusKind::Export);
             SendDlgItemMessage(IDC_PROGRESS, PBM_SETPOS, 100);

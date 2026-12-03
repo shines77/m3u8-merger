@@ -89,7 +89,7 @@ def describe_tracks(streams, measured=None):
         if kind == "video":
             width, height = stream.get("width", 0), stream.get("height", 0)
             resolution = f"{width}×{height}" if width and height else "未知"
-            lines.append(f"视频格式：{codec}，分辨率：{resolution}，帧率：{frame_rate(stream)}，码率：{bitrate}")
+            lines.append(f"视频格式：{codec}，分辨率：{resolution}，帧率：{frame_rate(stream)}，码率：{bitrate}。")
         else:
             count = positive_int(stream.get("channels"))
             channels = {1: "单声道", 2: "双声道"}.get(count, f"{count} 声道" if count else "未知")
@@ -97,8 +97,8 @@ def describe_tracks(streams, measured=None):
                 channels = "5.1"
             sampling = positive_int(stream.get("sample_rate"))
             sample_rate = f"{sampling} Hz" if sampling else "未知"
-            lines.append(f"音频格式：{codec}，声道：{channels}，采样率：{sample_rate}，比特率：{bitrate}")
-    return "，".join(lines)
+            lines.append(f"音频格式：{codec}，声道：{channels}，采样率：{sample_rate}，比特率：{bitrate}。")
+    return "\n".join(lines)
 
 
 def describe_media(duration, size, streams, measured=None, *, prefix=""):
